@@ -52,6 +52,39 @@ const LAST_PAGE_SESSION = '59e34b91-76f2-4b5b-9a78-73382d3fe8b1';
 const KEPT_SESSION = '1468854e-6b9b-4e7a-89e0-9f7b8771bdd7';
 
 describe('SessionManager', () => {
+  it('cancels a listed terminal and tool call using the reporting session and current item capabilities', async () => {
+    const requests: unknown[] = [];
+    const { manager } = setup({ fake: () => fakeV2Agent()
+      .onRequest(V2.methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+      .onRequest(V2.methods.agent.terminal.cancel, ({ params }) => { requests.push(params); return {}; })
+      .onRequest(V2.methods.agent.toolCall.cancel, ({ params }) => { requests.push(params); return {}; })
+      .onRequest(V2.methods.agent.session.prompt, async ({ client }) => {
+        const notify = (sessionId: string, update: V2.SessionUpdate) => client.notify(V2.methods.client.session.update, { sessionId, update });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+        await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'child' });
+        await notify('child', { sessionUpdate: 'terminal_update', terminalId: 'same', capabilities: { cancel: {} } });
+        await notify('child', { sessionUpdate: 'tool_call_update', toolCallId: 'same', capabilities: { cancel: {} }, status: 'paused' });
+        await notify('child', { sessionUpdate: 'tool_call_update', toolCallId: 'revoked', capabilities: { cancel: {} } });
+        await notify('child', { sessionUpdate: 'tool_call_update', toolCallId: 'revoked', capabilities: {} });
+        await notify('child', { sessionUpdate: 'terminal_update', terminalId: 'unlisted', capabilities: { cancel: {} } });
+        await notify('child', { sessionUpdate: 'state_update', state: 'idle', background: [
+          { type: 'terminal', terminalId: 'same' }, { type: 'tool_call', toolCallId: 'same' }, { type: 'tool_call', toolCallId: 'revoked' },
+        ] });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle' });
+        return { messageId: 'prompt' };
+      }) });
+    await manager.newSession('fake');
+    const root = address(FIRST_SESSION);
+    await manager.sendPrompt(root, 'Delegate');
+    await manager.cancelBackgroundWork(root, FIRST_SESSION, { kind: 'terminal', id: 'same' });
+    await manager.cancelBackgroundWork(root, 'child', { kind: 'terminal', id: 'unlisted' });
+    await manager.cancelBackgroundWork(root, 'child', { kind: 'tool_call', id: 'revoked' });
+    await manager.cancelBackgroundWork(root, 'child', { kind: 'terminal', id: 'same' });
+    await manager.cancelBackgroundWork(root, 'child', { kind: 'tool_call', id: 'same' });
+    expect(requests).toEqual([{ sessionId: 'child', terminalId: 'same' }, { sessionId: 'child', toolCallId: 'same' }]);
+    expect(manager.sessionState(root)?.children?.get('child')?.background).toHaveLength(3);
+  });
+
   it.each(['live', 'Load'] as const)('keeps confirmed assignments in the immediate parent transcript on %s', async (mode) => {
     const { manager } = setup({ fake: () => fakeV2Agent()
       .onRequest(V2.methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
@@ -213,13 +246,69 @@ describe('SessionManager', () => {
     ]);
   });
 
+  it('cancels only eligible active sessions in the selected branch while the root stays idle', async () => {
+    const cancellations: string[] = [];
+    const { manager } = setup({ fake: () => fakeV2Agent()
+      .onRequest(V2.methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+      .onNotification(V2.methods.agent.session.cancel, ({ params }) => { cancellations.push(params.sessionId); })
+      .onRequest(V2.methods.agent.session.prompt, async ({ client, params }) => {
+        const notify = (sessionId: string, update: V2.SessionUpdate) =>
+          client.notify(V2.methods.client.session.update, { sessionId, update });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+        const delegating = params.prompt.some((item) => item.type === 'text' && item.text === 'Delegate');
+        if (delegating) {
+          const capabilities = { cancel: {} };
+          await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'coordinator', capabilities });
+          await notify('coordinator', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+          for (const id of ['worker', 'deep', 'withdrawn', 'cleared', 'idle', 'sibling']) {
+            const parent = id === 'deep' ? 'worker' : id === 'sibling' ? FIRST_SESSION : 'coordinator';
+            await notify(parent, { sessionUpdate: 'subagent_update', sessionId: id, capabilities });
+            if (id !== 'idle') {
+              await notify(id, id === 'deep' ? { sessionUpdate: 'state_update', state: 'requires_action' }
+                : { sessionUpdate: 'state_update', state: 'running' });
+            }
+          }
+          await notify('coordinator', { sessionUpdate: 'subagent_update', sessionId: 'worker', title: 'Updated title' });
+          await notify('coordinator', { sessionUpdate: 'subagent_update', sessionId: 'withdrawn', capabilities: {} });
+          await notify('coordinator', { sessionUpdate: 'subagent_update', sessionId: 'cleared', capabilities: null });
+        } else {
+          for (const id of cancellations) {
+            await notify(id, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' });
+          }
+        }
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+        if (delegating) {
+          await notify('worker', { sessionUpdate: 'agent_message_chunk', messageId: 'background', content: { type: 'text', text: 'Still working' } });
+        }
+        return { messageId: 'prompt' };
+      }) });
+    await manager.newSession('fake');
+    const root = address(FIRST_SESSION);
+    await manager.sendPrompt(root, 'Delegate');
+    expect(manager.hasForegroundWork(root)).toBe(false);
+    expect(manager.sessionStatus(root)).not.toBe('working');
+    await manager.cancelChildBranch(root, FIRST_SESSION, FIRST_SESSION);
+    await manager.cancelChildBranch(root, FIRST_SESSION, 'worker');
+    await manager.cancelChildBranch(root, FIRST_SESSION, 'coordinator');
+    expect(manager.sessionState(root)?.children?.get('worker')?.activity).toBe('running');
+    expect(manager.sessionState(root)?.children?.get('deep')?.activity).toBe('requiresAction');
+    // The prompt response is a barrier for preceding notifications on this connection.
+    await manager.sendPrompt(root, 'Keep going');
+    expect(cancellations.sort()).toEqual(['deep', 'worker']);
+    const children = manager.sessionState(root)?.children;
+    expect(children?.get('worker')?.activity).toBe('idle');
+    expect(children?.get('deep')?.activity).toBe('idle');
+    expect(children?.get('coordinator')?.content.entries).toContainEqual(expect.objectContaining({ kind: 'childCompletion', childId: 'worker', stopReason: 'cancelled' }));
+    expect(children?.get('sibling')?.activity).toBe('running');
+  });
+
   it.each([true, false])('publishes staged v2 child history only if Load succeeds (%s)', async (succeeds) => {
     const loaded = deferred<undefined>();
     const finish = deferred<undefined>();
     const { manager } = setup({ fake: () => fakeV2Agent()
       .onRequest(V2.methods.agent.session.resume, async ({ client }) => {
         await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
-          update: { sessionUpdate: 'subagent_update', sessionId: 'replayed-child', state: { state: 'running' } } });
+          update: { sessionUpdate: 'subagent_update', sessionId: 'replayed-child', capabilities: { cancel: {} }, state: { state: 'running' } } });
         await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
           update: { sessionUpdate: 'subagent_update', sessionId: 'history-only', state: { state: 'running' } } });
         await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
@@ -233,6 +322,8 @@ describe('SessionManager', () => {
             recipientSessionId: 'replayed-child', content: [{ type: 'text', text: 'Original task' }] } });
         await client.notify(V2.methods.client.session.update, { sessionId: 'replayed-child',
           update: { sessionUpdate: 'subagent_update', sessionId: 'nested', state: { state: 'running' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'nested',
+          update: { sessionUpdate: 'tool_call_update', toolCallId: 'read', status: 'completed' } });
         await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
           update: { sessionUpdate: 'agent_message_chunk', messageId: 'replayed-parent', content: { type: 'text', text: 'Parent replay between stops' } } });
         await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
@@ -257,7 +348,7 @@ describe('SessionManager', () => {
           update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } });
         await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION, update: { sessionUpdate: 'replay_complete' } });
         await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
-          update: { sessionUpdate: 'subagent_update', sessionId: 'mirror-only', state: { state: 'idle', stopReason: 'end_turn' } } });
+          update: { sessionUpdate: 'subagent_update', sessionId: 'mirror-only', capabilities: { cancel: {} }, state: { state: 'idle', stopReason: 'end_turn' } } });
         loaded.resolve(undefined);
         await finish.promise;
         if (!succeeds) { throw new V2.RequestError(-32603, 'Incomplete child replay'); }
@@ -272,19 +363,19 @@ describe('SessionManager', () => {
     await settled;
     const child = manager.sessionState(address(FIRST_SESSION))?.children?.get('replayed-child');
     if (succeeds) {
-      expect(child).toMatchObject({ parentId: FIRST_SESSION, activity: 'idle' });
+      expect(child).toMatchObject({ parentId: FIRST_SESSION, activity: 'idle', cancellable: false });
       expect(JSON.stringify(child?.content)).toContain('Replay only');
       expect(child?.content.entries).toMatchObject([{ kind: 'turn', parts: [
         { kind: 'toolCalls', toolCalls: [{ title: 'Replay only' }] },
         { kind: 'childAssignment', childId: 'nested', text: null },
-        { kind: 'childCompletion', childId: 'nested', stopReason: 'end_turn' },
+        { kind: 'childCompletion', childId: 'nested', stopReason: 'end_turn', toolCallCount: 1 },
       ] }]);
       expect(manager.sessionState(address(FIRST_SESSION))?.children?.get('history-only')).toMatchObject({ activity: null });
-      expect(manager.sessionState(address(FIRST_SESSION))?.children?.get('mirror-only')).toMatchObject({ activity: 'idle' });
+      expect(manager.sessionState(address(FIRST_SESSION))?.children?.get('mirror-only')).toMatchObject({ activity: 'idle', cancellable: true });
       expect(manager.sessionState(address(FIRST_SESSION))?.content.entries).toMatchObject([
         { kind: 'childAssignment', childId: 'replayed-child', text: 'Original task' },
-        { kind: 'childCompletion', childId: 'replayed-child', stopReason: 'cancelled' },
-        { kind: 'childCompletion', childId: 'replayed-child', stopReason: 'end_turn' },
+        { kind: 'childCompletion', childId: 'replayed-child', stopReason: 'cancelled', toolCallCount: 2 },
+        { kind: 'childCompletion', childId: 'replayed-child', stopReason: 'end_turn', toolCallCount: 2 },
         { kind: 'childAssignment', childId: 'history-only', text: null },
         { kind: 'childAssignment', childId: 'mirror-only', text: null },
         { kind: 'childAssignment', childId: 'finished-first', text: null },

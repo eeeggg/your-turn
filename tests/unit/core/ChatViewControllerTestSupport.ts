@@ -181,6 +181,8 @@ export class FakeSessions implements ChatSessions {
     });
   });
   cancelTurn = vi.fn<ChatSessions['cancelTurn']>(async () => {});
+  cancelChildBranch = vi.fn<ChatSessions['cancelChildBranch']>(async () => {});
+  cancelBackgroundWork = vi.fn<ChatSessions['cancelBackgroundWork']>(async () => {});
   setMode = vi.fn<ChatSessions['setMode']>(async () => {});
   setConfigOption = vi.fn<ChatSessions['setConfigOption']>(async () => null);
   recordTurnEnded = vi.fn<SessionManager['recordTurnEnded']>();

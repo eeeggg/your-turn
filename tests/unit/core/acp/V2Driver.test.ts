@@ -114,6 +114,25 @@ const modelOption: V2.SessionConfigOption = {
 };
 
 describe('V2Driver', () => {
+  it('carries background work in a mirrored child state', async () => {
+    expect(await passedUp([SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: OTHER_SESSION_ID,
+      state: { state: 'idle', background: [{ type: 'terminal', terminalId: 'terminal' }] } }])).toEqual([
+      [SESSION_ID, { kind: 'childSession', childId: OTHER_SESSION_ID, activity: { state: 'idle', stopReason: null }, background: [{ kind: 'terminal', id: 'terminal' }] }],
+    ]);
+  });
+
+  it('carries reported background on idle and unknown snapshots, including an empty list', async () => {
+    expect(await passedUp(
+      [SESSION_ID, { sessionUpdate: 'state_update', state: 'idle', background: [
+        { type: 'terminal', terminalId: 'terminal' }, { type: 'tool_call', toolCallId: 'call' }, { type: 'subagent', sessionId: 'child' },
+      ] }],
+      [SESSION_ID, { sessionUpdate: 'state_update', state: 'unknown', background: [] }],
+    )).toEqual([
+      [SESSION_ID, { kind: 'foreground', state: 'idle', background: [{ kind: 'terminal', id: 'terminal' }, { kind: 'tool_call', id: 'call' }, { kind: 'subagent', id: 'child' }] }],
+      [SESSION_ID, { kind: 'activityUnknown', background: [] }],
+    ]);
+  });
+
   it('passes foreground snapshots up by session, including autonomous work and requires action', async () => {
     expect(await passedUp(
       [SESSION_ID, { sessionUpdate: 'state_update', state: 'idle' }],

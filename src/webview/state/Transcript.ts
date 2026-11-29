@@ -185,7 +185,7 @@ export type TranscriptAction =
   | { type: 'thoughtToggled'; turnId: EntryId; part: PartIndex; open: boolean }
   | { type: 'compactionToggled'; compactionId: string; open: boolean }
   | { type: 'toolCallToggled'; turnId: EntryId; toolCallId: string; open: boolean }
-  | { type: 'toolCallsToggled'; turnId: EntryId; part: PartIndex }
+  | { type: 'toolCallsToggled'; turnId: EntryId; part: PartIndex; collapsed?: boolean }
   /** A diff's file link, the `file`th file across the tool call's diffs. */
   | { type: 'diffFileClicked'; toolCallId: string; file: number }
   | { type: 'sendNowChosen'; id: EntryId }
@@ -473,12 +473,15 @@ export function updateTranscript(
           withToolCall(turn, action.toolCallId, (call) => (call.open === action.open ? call : { ...call, open: action.open })),
         ),
       );
-    case 'toolCallsToggled':
-      return stateOnly(
-        withTurn(transcript, action.turnId, (turn) =>
-          withPart(turn, action.part, (part) => (part.kind === 'toolCalls' ? { ...part, collapsed: !part.collapsed } : part)),
-        ),
-      );
+    case 'toolCallsToggled': {
+      const turn = transcript.entries.find((entry) => entry.id === action.turnId);
+      const part = turn?.kind === 'turn' ? turn.parts[action.part] : undefined;
+      if (part?.kind !== 'toolCalls') { return stateOnly(transcript); }
+      const collapsed = action.collapsed ?? !part.collapsed;
+      const next = withTurn(transcript, action.turnId, (turn) => withPart(turn, action.part, () => ({ ...part, collapsed })));
+      return stateOnly(transcript.projection ? { ...next, toolGroupOverrides: new Map(next.toolGroupOverrides)
+        .set(`${action.turnId}:${part.toolCalls[0]?.toolCallId ?? ''}`, collapsed) } : next);
+    }
     case 'diffFileClicked':
       return { state: transcript, outgoing: transcript.projection
         ? [{ type: 'openFile', target: transcript.projection.target, toolCallId: action.toolCallId, file: action.file }] : [] };

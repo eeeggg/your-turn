@@ -202,6 +202,10 @@ export function chatTranscriptScroll(window: Page): Locator {
   return chatFrame(window).locator('#transcriptScroll');
 }
 
+export function chatBackgroundWork(window: Page): Locator {
+  return chatFrame(window).getByRole('region', { name: 'Background work', exact: true });
+}
+
 export function jumpToEnd(window: Page): Locator {
   return chatFrame(window).getByRole('button', { name: 'Jump to the end', exact: true });
 }

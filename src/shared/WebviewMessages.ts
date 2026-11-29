@@ -179,6 +179,7 @@ interface PresentedChildCompletion {
   readonly childId: string;
   readonly stopReason: string | null;
   readonly descendantsActive?: true;
+  readonly toolCallCount?: number;
 }
 
 interface PresentedChildAssignment {
@@ -222,9 +223,12 @@ export interface ContentVersions {
 }
 
 interface ContentSnapshot {
+  readonly background?: BackgroundWorkSummary | null;
   readonly children?: readonly { readonly id: string; readonly parentId: string; readonly label: string;
     readonly held?: { readonly entryId: number; readonly status: 'running' | 'requiresAction' };
-    readonly descendants?: { readonly running: number; readonly requiresAction: number } }[];
+    readonly descendants?: { readonly running: number; readonly requiresAction: number };
+    readonly branchStop?: { readonly cancellable: number; readonly active: number };
+    readonly toolCallCount?: number }[];
   readonly versions?: ContentVersions;
   readonly target: PresentationTarget;
   /** Changes when image consent and pending reads are invalidated, not on every snapshot. */
@@ -249,13 +253,21 @@ interface InspectionSnapshot extends ContentSnapshot {
   readonly composer?: never;
 }
 
+interface BackgroundWorkSummary {
+  readonly terminals: number;
+  readonly toolCalls: number;
+  readonly childSessions: number;
+  readonly other: number;
+  readonly items: readonly { readonly kind: 'terminal' | 'tool_call' | 'subagent'; readonly id: string; readonly label: string; readonly cancellable: boolean; readonly ended: boolean }[];
+}
+
 export type ExtensionToWebviewMessage =
   | { type: 'viewSnapshot'; state: { activeSessionId: string | null; session: SessionSnapshot | null };
     tabs: SessionTabsSnapshot; running: boolean; loading: boolean; questions: Question[]; content: SelectedSnapshot | null }
   | ({ type: 'contentSnapshot' } & (SelectedSnapshot | InspectionSnapshot))
   | { type: 'contentPatch'; target: PresentationTarget; base: number; revision: number; patches: readonly ContentPatch[];
       currentTurn: number | null; nextId: number; usage: SessionUsage | null; running?: boolean; composer?: { readonly text: string; readonly revision: number };
-     queue?: SelectedSnapshot['queue']; children?: ContentSnapshot['children']; versions?: ContentVersions; baseTarget?: PresentationTarget }
+      queue?: SelectedSnapshot['queue']; children?: ContentSnapshot['children']; background?: BackgroundWorkSummary | null; versions?: ContentVersions; baseTarget?: PresentationTarget }
   | { type: 'contentManifestRequested'; target: PresentationTarget }
   | { type: 'markdownImageContext'; target: PresentationTarget; context: number; origin?: string }
   | ({ type: 'markdownImage'; context: number; occurrence: number; status?: 'consent' | 'loading' | 'retry' } & ImagePresentation)
@@ -301,6 +313,8 @@ export type WebviewToExtensionMessage =
   | { type: 'ready' }
   | { type: 'sendPrompt'; target: PresentationTarget; text: string }
   | { type: 'cancelTurn'; target: PresentationTarget }
+  | { type: 'cancelChildBranch'; target: PresentationTarget; childId: string }
+  | { type: 'cancelBackgroundWork'; target: PresentationTarget; kind: 'terminal' | 'tool_call'; id: string }
   | { type: 'pickerValueChosen'; target: PresentationTarget; pickerId: string; value: string }
   /** The `file`th file across the tool call's diffs in the shown session, as their `diff` contents list them. */
   | { type: 'openFile'; target: PresentationTarget; toolCallId: string; file: number }

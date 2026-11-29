@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { SessionStates, type SessionStateView, type QueueChange } from '@/core/sessions/States';
+import { canCancelBackgroundWork, cancellableChildBranch, SessionStates, type SessionStateView, type QueueChange } from '@/core/sessions/States';
 import { SessionInteractions } from '@/core/sessions/Interactions';
 import type { ShownDiffs } from '@/core/ToolCallDiffs';
 import type { TerminalDisplays, CommandSource } from '@/core/AgentTerminals';
@@ -10,6 +10,7 @@ import {
   type AcpSchema,
   type AgentCapabilities,
   type AuthMethod,
+  type BackgroundWorkTarget,
   type ConfigOption,
   type FileLink,
   type ForegroundState,
@@ -1020,6 +1021,27 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
 
     logDebug('Cancelling turn', { sessionId });
     await driver.cancel(sessionId);
+  }
+
+  async cancelChildBranch(root: SessionIdentity, parentId: string, childId: string): Promise<void> {
+    const session = this.getActiveSession();
+    if (session?.sessionId !== root.sessionId || session.agentName !== root.configuredName
+      || this.loading.has(session) || this.reloading.has(session) || this.closing.has(session)) { return; }
+    const driver = this.driverFor(session);
+    if (driver?.schema !== 'v2' || driver.closed) { return; }
+    const targets = cancellableChildBranch(this.retained.view(root)?.children, parentId, childId);
+    await Promise.all(targets.map((id) => driver.cancel(id, 'child')));
+  }
+
+  async cancelBackgroundWork(root: SessionIdentity, sessionId: string, target: BackgroundWorkTarget): Promise<void> {
+    const session = this.getActiveSession();
+    if (session?.sessionId !== root.sessionId || session.agentName !== root.configuredName
+      || this.loading.has(session) || this.reloading.has(session) || this.closing.has(session)) { return; }
+    const driver = this.driverFor(session);
+    if (driver?.schema !== 'v2' || driver.closed) { return; }
+    const state = this.retained.view(root);
+    const owner = sessionId === root.sessionId ? state : state?.children?.get(sessionId);
+    if (owner && canCancelBackgroundWork(owner, target)) { await driver.cancelBackgroundWork?.(sessionId, target); }
   }
 
   sessionNeedsStop(session: SessionInfo): boolean {

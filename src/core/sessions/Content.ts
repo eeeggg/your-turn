@@ -75,6 +75,7 @@ interface ChildCompletion {
   readonly childId: string;
   readonly stopReason: string | null;
   readonly descendantsActive?: true;
+  readonly toolCallCount?: number;
 }
 
 interface ChildAssignment {
@@ -102,6 +103,7 @@ export interface SessionContent {
   readonly pendingChildAnnouncements?: ReadonlyMap<string, ChildAssignment>;
   readonly currentTurn: number | null;
   readonly nextId: number;
+  readonly toolCallCount?: number;
 }
 
 export const initialContent: SessionContent = { entries: [], currentTurn: null, nextId: 1 };
@@ -156,14 +158,17 @@ function replaceChildAssignment(content: SessionContent, old: ChildAssignment, e
   }) };
 }
 
-export function withChildCompletion(content: SessionContent, childId: string, stopReason: string | null, heldId?: number, descendantsActive = false): SessionContent {
+export function withChildCompletion(content: SessionContent, childId: string, stopReason: string | null,
+  toolCallCount: number, heldId?: number, descendantsActive = false): SessionContent {
   const entry: ChildCompletion = { kind: 'childCompletion', id: heldId ?? content.nextId, childId, stopReason,
+    ...(toolCallCount ? { toolCallCount } : {}),
     ...(descendantsActive ? { descendantsActive: true } : {}) };
   return heldId === undefined ? appendChildEntry(content, entry) : placeChildEntry(content, entry);
 }
 
-export function withReplayedChildCompletion(content: SessionContent, childId: string, stopReason: string | null): SessionContent {
-  const completion: ChildCompletion = { kind: 'childCompletion', id: content.nextId, childId, stopReason };
+export function withReplayedChildCompletion(content: SessionContent, childId: string, stopReason: string | null, toolCallCount: number): SessionContent {
+  const completion: ChildCompletion = { kind: 'childCompletion', id: content.nextId, childId, stopReason,
+    ...(toolCallCount ? { toolCallCount } : {}) };
   const afterCard = (items: readonly (SessionContent['entries'][number] | ContentPart)[], index: number) => {
     let end = index + 1;
     for (let item = items[end]; item?.kind === 'childCompletion' && item.childId === childId; item = items[end]) {
@@ -279,7 +284,7 @@ export function updateContent(content: SessionContent, update: SessionUpdate, no
       }
       const call: ToolCall = { toolCallId: update.toolCallId, title: update.title ?? '', status: update.status ?? 'pending', content: update.content ?? [],
         ...(update.toolKind !== undefined ? { toolKind: update.toolKind } : {}) };
-      return inCurrentTurn(content, (turn) => {
+      return inCurrentTurn({ ...content, toolCallCount: (content.toolCallCount ?? 0) + 1 }, (turn) => {
         const last = turn.parts.at(-1);
         return last?.kind === 'toolCalls'
           ? withLastPart(turn, { ...last, toolCalls: [...last.toolCalls, call] }, 'replacing', now)

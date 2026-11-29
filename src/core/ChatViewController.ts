@@ -26,7 +26,7 @@ import type {
   WebviewToExtensionMessage,
 } from '@/shared/WebviewMessages';
 import type { SessionEnvironment, SessionInfo, SessionManager } from '@/core/sessions/Manager';
-import { descendantActivity, type SessionStateView } from '@/core/sessions/States';
+import { backgroundWorkKey, childBranchTotals, type SessionStateView } from '@/core/sessions/States';
 import type { SessionDelivery, SessionLoad, SessionIdentity, SessionRegistration } from '@/core/sessions/UpdateHandler';
 import type { CommandSource } from '@/core/AgentTerminals';
 import type { ShownContent } from '@/core/CommandOutput';
@@ -57,6 +57,8 @@ export type ChatSessions = Pick<
   | 'sessionToolCallDiffs'
   | 'openCommandOutput'
   | 'cancelTurn'
+  | 'cancelChildBranch'
+  | 'cancelBackgroundWork'
   | 'setMode'
   | 'setConfigOption'
   | 'hasForegroundWork'
@@ -329,7 +331,7 @@ export class ChatViewController {
             const target = { ...message.target, sessionId: message.sessionId, projection: ++this.projectionSequence };
             const snapshot: Snapshot = { type: 'contentSnapshot', target, readingRequest: message.request, revision: 0,
               entries: this.presentContent(child.content, { agentName: target.configuredName, sessionId: target.sessionId, cwd: '' }, new Map()),
-              currentTurn: child.content.currentTurn, nextId: child.content.nextId, usage: null, terminals: [] };
+              currentTurn: child.content.currentTurn, nextId: child.content.nextId, usage: null, terminals: [], background: backgroundSummary(child, state?.children) };
             const delivery = deliveryState();
             delivery.firstRepairable = target.projection;
             delivery.pending = snapshot;
@@ -463,6 +465,19 @@ export class ChatViewController {
         if (!this.currentTarget(message.target)) { break; }
         await this.cancelTurn();
         break;
+      case 'cancelChildBranch':
+      case 'cancelBackgroundWork': {
+        const root = this.projected?.snapshot.target;
+        const shown = this.reading?.projection.snapshot.target ?? root;
+        if (!root || !shown || !samePresentationTarget(message.target, shown) || !this.currentTarget(root)) { break; }
+        try {
+          if (message.type === 'cancelChildBranch') { await this.sessions.cancelChildBranch(root, shown.sessionId, message.childId); }
+          else { await this.sessions.cancelBackgroundWork(root, shown.sessionId, { kind: message.kind, id: message.id }); }
+        } catch (e) {
+          logError('Cancellation failed', e);
+        }
+        break;
+      }
       case 'pickerValueChosen':
         if (!this.currentTarget(message.target)) { break; }
         logDebug('Picker value selected', { pickerId: message.pickerId, value: message.value });
@@ -984,6 +999,7 @@ export class ChatViewController {
       composer: { ...state.composer },
       queue: state.queue.map((entry) => ({ ...entry })),
       nextId: state.content.nextId, usage: state.usage,
+      background: backgroundSummary(state, state.children),
       terminals,
       ...(state.children ? { children: childSessions(state) } : {}),
       ...(continues ? { versions: { entries: [...delivery.entries], terminals: [...delivery.terminals] } } : {}),
@@ -1009,8 +1025,11 @@ export class ChatViewController {
     this.updateReading(state);
     const identities = state.children === previous.state.children ? previous.snapshot.children : childSessions(state);
     const children = isDeepStrictEqual(identities, previous.snapshot.children) ? previous.snapshot.children : identities;
+    const summary = backgroundSummary(state, state.children);
+    const background = isDeepStrictEqual(summary, previous.snapshot.background) ? previous.snapshot.background : summary;
     if (state.content === previous.state.content && state.terminals === previous.state.terminals && state.usage === previous.state.usage
-      && state.composer === previous.state.composer && state.queue === previous.state.queue && running === previous.running && children === previous.snapshot.children) {
+      && state.composer === previous.state.composer && state.queue === previous.state.queue && running === previous.running
+      && children === previous.snapshot.children && background === previous.snapshot.background) {
       this.projected = { ...previous, state };
       return;
     }
@@ -1028,6 +1047,7 @@ export class ChatViewController {
     const snapshot = { ...previous.snapshot, composer: { ...state.composer },
       queue: state.queue.map((entry) => ({ ...entry })),
       ...(children ? { children } : {}),
+      background: background ?? null,
       entries, revision: previous.snapshot.revision + 1, currentTurn: state.content.currentTurn, nextId: state.content.nextId, usage: state.usage,
       terminals: [...state.terminals].map(([terminalId, terminal]) => ({ terminalId, ...terminal })) };
     this.projected = { ...previous, state, snapshot, running };
@@ -1035,11 +1055,12 @@ export class ChatViewController {
       ...(running === previous.running ? {} : { running }),
       ...(state.composer === previous.state.composer ? {} : { composer: snapshot.composer }),
       ...(children !== previous.snapshot.children ? { children } : {}),
+      ...(background !== previous.snapshot.background ? { background: snapshot.background } : {}),
       ...(state.queue === previous.state.queue ? {} : { queue: snapshot.queue }),
     });
   }
 
-  private publishPatch(delivery: Delivery, snapshot: Snapshot, patches: ProjectedPatch['patches'], controls: Pick<ProjectedPatch, 'running' | 'composer' | 'children' | 'queue'> = {}): void {
+  private publishPatch(delivery: Delivery, snapshot: Snapshot, patches: ProjectedPatch['patches'], controls: Pick<ProjectedPatch, 'running' | 'composer' | 'children' | 'queue' | 'background'> = {}): void {
     const { revision, entries } = snapshot;
     for (const patch of patches) {
       switch (patch.kind) {
@@ -1151,8 +1172,9 @@ export class ChatViewController {
     };
     this.post({ type: 'contentPatch', target: snapshot.target, base: revision, revision: snapshot.revision, patches,
       ...(baseTarget ? { baseTarget } : {}),
-      currentTurn: snapshot.currentTurn, nextId: snapshot.nextId, usage: snapshot.usage, versions: current,
-      ...(snapshot.readingRequest === undefined ? { running, composer: snapshot.composer, queue: snapshot.queue, ...(snapshot.children ? { children: snapshot.children } : {}) } : {}) });
+      currentTurn: snapshot.currentTurn, nextId: snapshot.nextId, usage: snapshot.usage, versions: current, background: snapshot.background ?? null,
+      ...(snapshot.readingRequest === undefined ? { running, composer: snapshot.composer, queue: snapshot.queue,
+        ...(snapshot.children ? { children: snapshot.children } : {}) } : {}) });
   }
 
   private updateReading(state: SessionStateView): void {
@@ -1161,11 +1183,14 @@ export class ChatViewController {
     const previous = reading.projection.snapshot;
     const target = previous.target;
     const child = state.children?.get(target.sessionId);
-    if (!child || child.content === reading.content) { return; }
+    if (!child) { return; }
+    const summary = backgroundSummary(child, state.children);
+    const background = isDeepStrictEqual(summary, previous.background) ? previous.background : summary;
+    if (child.content === reading.content && background === previous.background) { return; }
+    const contentChanged = child.content !== reading.content;
     reading.content = child.content;
-    const projected = this.presentContent(child.content, { agentName: target.configuredName, sessionId: target.sessionId, cwd: '' }, new Map());
     // Child image budgets reset on projection. Keep equal entries and parts stable for incremental patches.
-    const entries = projected.map((entry, index) => {
+    const entries = contentChanged ? this.presentContent(child.content, { agentName: target.configuredName, sessionId: target.sessionId, cwd: '' }, new Map()).map((entry, index) => {
       const old = previous.entries[index];
       if (isDeepStrictEqual(old, entry) && old) { return old; }
       if (old?.kind !== 'turn' || entry.kind !== 'turn' || old.id !== entry.id) { return entry; }
@@ -1173,10 +1198,11 @@ export class ChatViewController {
         const prior = old.parts[at];
         return prior && isDeepStrictEqual(prior, part) ? prior : part;
       }) };
-    });
-    const snapshot = { ...previous, entries, revision: previous.revision + 1, currentTurn: child.content.currentTurn, nextId: child.content.nextId };
+    }) : previous.entries;
+    const snapshot = { ...previous, entries, revision: previous.revision + 1, currentTurn: child.content.currentTurn, nextId: child.content.nextId, background: background ?? null };
     reading.projection.snapshot = snapshot;
-    this.publishPatch(reading.delivery, snapshot, contentPatches(previous.entries, entries));
+    this.publishPatch(reading.delivery, snapshot, contentChanged ? contentPatches(previous.entries, entries) : [],
+      background !== previous.background ? { background: snapshot.background } : {});
   }
 
   private presentContent(content: SessionStateView['content'], owner: { agentName: string; sessionId: string; cwd: string }, childBudget?: Map<string, number>): Extract<ExtensionToWebviewMessage, { type: 'contentSnapshot' }>['entries'] {
@@ -1256,13 +1282,29 @@ export class ChatViewController {
 
 }
 
+function backgroundSummary({ background, work }: Pick<SessionStateView, 'background' | 'work'>, children: SessionStateView['children']) {
+  if (background === null) { return null; }
+  const counts = { terminal: 0, tool_call: 0, subagent: 0, other: 0 };
+  const items = background.flatMap((item) => {
+    counts[item.kind]++;
+    if (item.kind === 'other') { return []; }
+    const metadata = item.kind === 'subagent' ? undefined : work?.get(backgroundWorkKey(item));
+    const label = item.kind === 'subagent' ? children?.get(item.id)?.title : metadata?.label;
+    return [{ ...item, label: label?.trim() || item.id, cancellable: metadata?.cancellable === true && !metadata.ended, ended: metadata?.ended === true }];
+  });
+  return { terminals: counts.terminal, toolCalls: counts.tool_call, childSessions: counts.subagent, other: counts.other, items };
+}
+
 function childSessions(state: SessionStateView) {
   if (!state.children) { return []; }
-  const totals = descendantActivity(state.children);
+  const totals = childBranchTotals(state.children);
   return [...state.children].map(([id, child]) => {
-    const descendants = totals.get(id);
+    const { running, requiresAction, toolCallCount, cancellable } = totals.get(id) ?? { running: 0, requiresAction: 0, toolCallCount: 0, cancellable: 0 };
+    const active = running + requiresAction + (child.activity === 'running' || child.activity === 'requiresAction' ? 1 : 0);
     return { id, parentId: child.parentId, label: child.title?.trim() || id,
-      ...(descendants ? { descendants } : {}),
+      ...(running || requiresAction ? { descendants: { running, requiresAction } } : {}),
+      ...(cancellable ? { branchStop: { cancellable, active } } : {}),
+      ...(toolCallCount && (child.heldId !== undefined || running || requiresAction) ? { toolCallCount } : {}),
       ...(child.heldId !== undefined && (child.activity === 'running' || child.activity === 'requiresAction')
         ? { held: { entryId: child.heldId, status: child.activity } } : {}),
     };

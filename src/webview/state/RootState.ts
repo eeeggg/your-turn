@@ -39,8 +39,9 @@ import {
 /** Everything the chat view shows. */
 export interface RootState {
   readonly children?: Extract<ExtensionToWebviewMessage, { type: 'contentSnapshot' }>['children'];
+  readonly background?: Extract<ExtensionToWebviewMessage, { type: 'contentSnapshot' }>['background'];
   readonly readingRequest?: number;
-  readonly inspection?: { readonly path: readonly string[]; readonly transcript: TranscriptState; readonly received: boolean } | undefined;
+  readonly inspection?: { readonly path: readonly string[]; readonly transcript: TranscriptState; readonly received: boolean; readonly background?: RootState['background'] } | undefined;
   readonly activeSession: ActiveSession | null;
   readonly sessionTabs: SessionTabsSnapshot;
   readonly tabAnnouncement: Extract<ExtensionToWebviewMessage, { type: 'sessionTabAnnouncement' }> | null;
@@ -56,6 +57,8 @@ export type Action = ExtensionToWebviewMessage | PickerAction | PromptBoxAction 
   | { type: 'childBack' }
   | { type: 'childTranscriptAction'; action: TranscriptAction }
   | { type: 'cancelTurnRequested' }
+  | { type: 'cancelChildBranchRequested'; id: string }
+  | { type: 'cancelBackgroundWorkRequested'; kind: 'terminal' | 'tool_call'; id: string }
   | { type: 'sessionTabSelected' | 'sessionTabClosed'; tabId: string };
 
 export const initialState: RootState = {
@@ -126,7 +129,7 @@ export function update(state: RootState, action: Action, now: number): Transitio
     return { state: next === transcript ? state : { ...state, inspection: { ...inspection, transcript: next } }, outgoing: [] };
   }
   if (action.type === 'loadSessionStart' || action.type === 'clearTranscript') {
-    state = state.inspection || state.children ? { ...state, inspection: undefined, children: undefined } : state;
+    state = state.inspection || state.children || state.background ? { ...state, inspection: undefined, children: undefined, background: null } : state;
   }
   if (action.type === 'contentManifestRequested') {
     return { state, outgoing: contentManifest(transcriptFor(state, action.target), action.target) };
@@ -135,6 +138,17 @@ export function update(state: RootState, action: Action, now: number): Transitio
     const target = state.transcript.projection?.target;
     return { state, outgoing: target && state.activeSession?.turnRunning && state.activeSession.sessionId === target.sessionId
       ? [{ type: 'cancelTurn', target }] : [] };
+  }
+  if (action.type === 'cancelChildBranchRequested') {
+    const target = (state.inspection ? state.inspection.transcript : state.transcript).projection?.target;
+    return { state, outgoing: target && state.children?.some((child) => child.id === action.id && child.parentId === target.sessionId && child.branchStop)
+      ? [{ type: 'cancelChildBranch', target, childId: action.id }] : [] };
+  }
+  if (action.type === 'cancelBackgroundWorkRequested') {
+    const target = (state.inspection ? state.inspection.transcript : state.transcript).projection?.target;
+    const background = state.inspection ? state.inspection.background : state.background;
+    return { state, outgoing: target && background?.items.some((item) => item.kind === action.kind && item.id === action.id && item.cancellable)
+      ? [{ type: 'cancelBackgroundWork', target, kind: action.kind, id: action.id }] : [] };
   }
   if (action.type === 'viewSnapshot') {
     if (action.content && state.transcript.projection && action.content.target.projection <= state.transcript.projection.target.projection) {
@@ -148,7 +162,7 @@ export function update(state: RootState, action: Action, now: number): Transitio
       pickers: updatePickers(state.pickers, controls, action.content?.target).state,
       questions: updateQuestions(state.questions, { type: 'questions', questions: action.questions }, action.content?.target).state,
       transcript: action.content ? state.transcript : { ...updateTranscript(state.transcript, controls, now).state, projection: null },
-      ...(!action.content ? { children: undefined, inspection: undefined } : {}),
+      ...(!action.content ? { children: undefined, inspection: undefined, background: null } : {}),
     };
     return action.content ? update(selected, { type: 'contentSnapshot', ...action.content }, now)
       : { state: selected, outgoing: [] };
@@ -166,7 +180,7 @@ export function update(state: RootState, action: Action, now: number): Transitio
       if (!reading || state.readingRequest !== action.readingRequest || !isReadingTarget(state, action.target)) {
         return { state, outgoing: [] };
       }
-      return { state: { ...state, inspection: { ...reading, received: true, transcript: { ...transcript,
+      return { state: { ...state, inspection: { ...reading, received: true, background: action.background, transcript: { ...transcript,
         sessionId: action.target.sessionId, entries: action.entries, nextId: action.nextId, currentTurn: action.currentTurn,
         projection: { target: action.target, revision: action.revision, ...(action.versions ? { versions: action.versions } : {}) },
       } } }, outgoing: [] };
@@ -181,7 +195,7 @@ export function update(state: RootState, action: Action, now: number): Transitio
     const outgoing: WebviewToExtensionMessage[] = initialDraft ? [{ type: 'composerEdited', target: action.target, revision: 1, text: promptBox.text }] : [];
     const imageRequest = keepImages && pendingImageContext(state.transcript, action.target);
     if (imageRequest) { outgoing.push(imageRequest); }
-    return { state: { ...state, promptBox, children: action.children, inspection: sameSession && !state.activeSession?.loading ? state.inspection : undefined, transcript: {
+    return { state: { ...state, promptBox, children: action.children, background: action.background, inspection: sameSession && !state.activeSession?.loading ? state.inspection : undefined, transcript: {
       ...(sameSession ? state.transcript : initialTranscript), sessionId: action.target.sessionId,
       markdownImageEpoch: action.markdownImageEpoch,
       ...(!keepImages ? { markdownContext: null, markdownContextRequested: false, markdownOrigin: null, markdownImages: initialTranscript.markdownImages } : {}),
@@ -320,11 +334,13 @@ export function update(state: RootState, action: Action, now: number): Transitio
       } }, currentTurn: action.currentTurn,
       nextId: Math.max(transcript.nextId, action.nextId), usage: action.usage, terminals,
     };
-    if (reading) { return { state: { ...state, inspection: { ...reading, transcript: next } }, outgoing: [] }; }
+    if (reading) { return { state: { ...state, inspection: { ...reading, transcript: next,
+      background: action.background === undefined ? reading.background : action.background } }, outgoing: [] }; }
     const activeSession = action.running === undefined ? state.activeSession
       : updateActiveSession(state.activeSession, { type: 'foregroundActivity', running: action.running });
     const imageRequest = pendingImageContext(transcript, action.target);
     return { state: { ...state, activeSession, children: action.children ?? state.children,
+      background: action.background === undefined ? state.background : action.background,
       promptBox: action.composer ? projectedComposer(state.promptBox, action.composer, true) : state.promptBox,
       transcript: { ...next, queued: action.queue ? projectedQueue(transcript.queued, action.queue) : transcript.queued },
     }, outgoing: imageRequest ? [imageRequest] : [] };
@@ -355,13 +371,6 @@ export function update(state: RootState, action: Action, now: number): Transitio
   const transcript = updateTranscript(state.transcript, action, now, updatedSession?.turnRunning ?? false);
   if (action.type === 'thoughtToggled' && transcript.state !== state.transcript && transcript.state.projection !== null) {
     transcript.state = { ...transcript.state, thoughtOverrides: new Map(transcript.state.thoughtOverrides).set(`${action.turnId}:${action.part}`, action.open) };
-  }
-  if (action.type === 'toolCallsToggled' && transcript.state !== state.transcript && transcript.state.projection !== null) {
-    const entry = transcript.state.entries.find((entry) => entry.id === action.turnId);
-    const part = entry?.kind === 'turn' ? entry.parts[action.part] : undefined;
-    if (part?.kind === 'toolCalls') {
-      transcript.state = { ...transcript.state, toolGroupOverrides: new Map(transcript.state.toolGroupOverrides).set(`${action.turnId}:${part.toolCalls[0]?.toolCallId ?? ''}`, part.collapsed) };
-    }
   }
   if (promptBox.outgoing.some((message) => message.type === 'sendPrompt')) {
     transcript.state = { ...transcript.state, followRequests: transcript.state.followRequests + 1 };

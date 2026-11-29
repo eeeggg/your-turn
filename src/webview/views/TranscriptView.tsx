@@ -93,13 +93,17 @@ function ChildEntry({ entry }: { entry: ChildCompletion | Extract<TranscriptEntr
       </button>
     </div>;
   }
-  return <ChildSummary childId={entry.childId} entryId={entry.id} stopReason={entry.stopReason} foregroundOnly={entry.descendantsActive === true} />;
+  return <ChildSummary childId={entry.childId} entryId={entry.id} stopReason={entry.stopReason} foregroundOnly={entry.descendantsActive === true}
+    toolCallCount={entry.toolCallCount} />;
 }
 
-function ChildSummary({ childId, entryId, activity, stopReason: reason, foregroundOnly, descendants }: { childId: string; entryId: number | string;
+function ChildSummary({ childId, entryId, activity, stopReason: reason, foregroundOnly, descendants, toolCallCount, branchStop }: { childId: string; entryId: number | string;
   activity?: 'running' | 'requiresAction'; stopReason?: string | null; foregroundOnly?: boolean;
-  descendants?: { readonly running: number; readonly requiresAction: number } }) {
+  descendants?: { readonly running: number; readonly requiresAction: number }; toolCallCount?: number | undefined;
+  branchStop?: { readonly cancellable: number; readonly active: number } | undefined }) {
   const open = use(OpenChildTranscript);
+  const dispatch = useDispatch();
+  const coverageId = useId();
   const label = useSelector((state) => state.children?.find(({ id }) => id === childId)?.label);
   const title = label ?? childId;
   const status = reason === 'end_turn' ? foregroundOnly ? 'Turn ended' : 'Finished' : reason === 'cancelled' ? 'Cancelled' : reason === 'error' ? 'Failed'
@@ -109,14 +113,28 @@ function ChildSummary({ childId, entryId, activity, stopReason: reason, foregrou
   const running = activity === 'running' || (activity === undefined && (descendants?.running ?? 0) > 0);
   const Icon = activity === 'requiresAction' || (descendants?.requiresAction ?? 0) > 0 ? CircleAlert : running ? CircleDot : reason === 'end_turn' ? CircleCheck
     : reason === 'cancelled' ? CircleStop : reason === 'error' ? CircleX : CircleMinus;
-  const counts = descendants ? `${descendants.running ? ` · ${descendants.running} descendant${descendants.running === 1 ? '' : 's'} working` : ''}${descendants.requiresAction ? ` · ${descendants.requiresAction} descendant${descendants.requiresAction === 1 ? ' needs' : 's need'} action` : ''}` : '';
+  const counts = [
+    descendants?.running ? `${descendants.running} descendant${descendants.running === 1 ? '' : 's'} working` : '',
+    descendants?.requiresAction ? `${descendants.requiresAction} descendant${descendants.requiresAction === 1 ? ' needs' : 's need'} action` : '',
+    toolCallCount ? `${toolCallCount} tool call${toolCallCount === 1 ? '' : 's'}` : '',
+  ].filter(Boolean).map((count) => ` · ${count}`).join('');
   const held = reason === undefined;
+  const partial = branchStop && branchStop.cancellable < branchStop.active;
   return <div className={childRow}>
     <div className={childFrame}>
       <div className={childHeader}>
         <Icon size={14} aria-hidden="true" className={Icon === CircleDot ? 'flex-none animate-pulse text-progress motion-reduce:animate-none' : 'flex-none text-muted-foreground'} />
         <span className={childTitle}>{title}{!held && ` — ${status}`}{counts}</span>
+        {branchStop && <button type="button" aria-label={`Stop branch: ${title}`} title={`Stop branch: ${title}`}
+          aria-describedby={partial ? coverageId : undefined}
+          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-failure hover:bg-background focus-visible:outline-1 focus-visible:outline-ring"
+          onClick={() => dispatch({ type: 'cancelChildBranchRequested', id: childId })}>
+          <CircleStop size={14} aria-hidden="true" />
+        </button>}
       </div>
+      {partial && <div id={coverageId} className="pl-5 pr-1.5 text-xs text-muted-foreground">
+        {branchStop.cancellable} of {branchStop.active} active sessions can be stopped directly.
+      </div>}
     </div>
     <button type="button" aria-label={`${title} — ${status}${counts}`} title={`Open ${title} transcript (${status}${counts})`}
       data-child-entry={entryId} data-held-child={held ? '' : undefined} data-child-branch={held ? `branch:${childId}` : undefined}
@@ -131,7 +149,7 @@ function HeldChildren({ parentId }: { parentId: string | null | undefined }) {
   const children = useSelector((state) => state.children);
   const held = children?.filter((child) => child.parentId === parentId && (child.held ?? child.descendants) !== undefined);
   return held?.length ? <section aria-label="Active child sessions" className="flex max-h-32 shrink-0 flex-col gap-1 overflow-y-auto px-3 py-1">
-    {held.map(({ id, held, descendants }) => <ChildSummary key={id} childId={id} entryId={held?.entryId ?? `branch:${id}`}
+    {held.map(({ id, held, descendants, toolCallCount, branchStop }) => <ChildSummary key={id} childId={id} entryId={held?.entryId ?? `branch:${id}`} toolCallCount={toolCallCount} branchStop={branchStop}
       {...(held ? { activity: held.status } : {})} {...(descendants ? { descendants } : {})} />)}
   </section> : null;
 }
@@ -151,7 +169,7 @@ export function ChildTranscript() {
   const entries = useTranscript((state) => state.entries);
   const sessionId = useTranscript((state) => state.sessionId);
   const received = useSelector((state) => state.inspection?.received);
-  return <><div tabIndex={-1} className="messages flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3">
+  return <>{received && <BackgroundWork />}<div tabIndex={-1} className="messages flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3">
     {!received ? <p role="status">Opening child transcript…</p> : entries.length === 0 && <p>No child transcript has been reported.</p>}
     {entries.map((entry) => <Entry key={entry.id} entry={entry} />)}
   </div>{received && <HeldChildren parentId={sessionId} />}</>;
@@ -167,7 +185,7 @@ export function TranscriptView() {
   const empty = useSelector((state) => showsEmptyState(state.transcript, state.activeSession));
   const followRequests = useSelector((state) => state.transcript.followRequests);
   const turnRunning = useSelector((state) => state.activeSession?.turnRunning ?? false);
-  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom();
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom, state: follow } = useStickToBottom();
   // Offered while the user reads during a turn, and kept after the turn ends until they are back at the bottom.
   const [jumpOffered, setJumpOffered] = useState(false);
   if (jumpOffered ? isAtBottom : !isAtBottom && turnRunning) {
@@ -178,7 +196,45 @@ export function TranscriptView() {
     void scrollToBottom();
   }, [followRequests, scrollToBottom]);
 
+  useLayoutEffect(() => {
+    const pane = scrollRef.current;
+    const content = contentRef.current;
+    if (!pane || !content) { return; }
+    let viewportHeight = pane.clientHeight;
+    let contentHeight = content.offsetHeight;
+    let scrollViewportHeight = viewportHeight;
+    const markViewportClamp = () => {
+      const height = pane.clientHeight;
+      const top = pane.scrollTop;
+      // A larger viewport can clamp scrollTop backward without the user scrolling up.
+      if (follow.isAtBottom && height > scrollViewportHeight && top < (follow.lastScrollTop ?? top)
+        && pane.scrollHeight - height - top <= 1) {
+        follow.ignoreScrollToTop = top;
+      }
+      scrollViewportHeight = height;
+    };
+    pane.addEventListener('scroll', markViewportClamp, true);
+    const observer = new ResizeObserver(() => {
+      const nextViewportHeight = pane.clientHeight;
+      const nextContentHeight = content.offsetHeight;
+      const needsCorrection = nextViewportHeight !== viewportHeight || nextContentHeight < contentHeight;
+      viewportHeight = nextViewportHeight;
+      contentHeight = nextContentHeight;
+      // The helper handles content growth. Its preserve option checks the lock, not proximity to the bottom.
+      if (needsCorrection && pane.scrollHeight - nextViewportHeight - pane.scrollTop > 1) {
+        void scrollToBottom({ wait: true, preserveScrollPosition: true });
+      }
+    });
+    observer.observe(pane);
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+      pane.removeEventListener('scroll', markViewportClamp, true);
+    };
+  }, [contentRef, scrollRef, scrollToBottom, follow]);
+
   return <>
+    <BackgroundWork />
     <div className="transcript relative flex min-h-0 flex-1 flex-col" id="transcript">
       <div
         className="transcript-scroll flex-1 overflow-y-auto"
@@ -199,6 +255,48 @@ export function TranscriptView() {
     </div>
     <HeldChildren parentId={sessionId} />
   </>;
+}
+
+function useBackgroundWork() {
+  const child = use(ChildTranscriptContext);
+  return useSelector((state) => child ? state.inspection?.background : state.background);
+}
+
+function BackgroundStop({ kind, id, label, inline = false }: { kind: 'terminal' | 'tool_call'; id: string; label: string; inline?: boolean }) {
+  const dispatch = useDispatch();
+  return <button type="button" aria-label={`Stop ${label}`} title={inline ? `Stop ${label}` : undefined}
+    className={`shrink-0 cursor-pointer text-failure ${inline ? 'inline-flex size-5 items-center justify-center rounded-sm hover:bg-background focus-visible:outline-1 focus-visible:outline-ring' : 'hover:underline'}`}
+    onClick={() => dispatch({ type: 'cancelBackgroundWorkRequested', kind, id })}>{inline ? <CircleStop size={14} aria-hidden="true" /> : 'Stop'}</button>;
+}
+
+function belongsToCall(item: { readonly kind: string; readonly id: string }, call: ToolCall): boolean {
+  return item.kind === 'tool_call' ? item.id === call.toolCallId
+    : item.kind === 'terminal' && call.content.some((part) => part.kind === 'terminal' && part.terminalId === item.id);
+}
+
+function BackgroundWork() {
+  const background = useBackgroundWork();
+  const children = useSelector((state) => state.children);
+  const dispatch = useDispatch();
+  if (!background) { return null; }
+  const counts: readonly (readonly [number, string])[] = [[background.terminals, 'terminal'], [background.toolCalls, 'tool call'],
+    [background.childSessions, 'child session'], [background.other, 'other item']];
+  const text = counts.filter(([count]) => count > 0).map(([count, label]) => `${count} ${label}${count === 1 ? '' : 's'}`).join(', ');
+  return text ? <section aria-label="Background work" className="max-h-32 shrink-0 overflow-y-auto border-b border-border bg-muted px-3 py-1 text-sm">
+    <div>Background work: {text}</div>
+    {background.items.length > 0 && <ul>
+      {background.items.map(({ kind, id, label, cancellable }) => {
+        const branch = kind === 'subagent' ? children?.find((child) => child.id === id)?.branchStop : undefined;
+        return <li key={`${kind}:${id}`} className="flex items-baseline justify-between gap-2">
+          <span className="min-w-0 wrap-anywhere">{kind === 'subagent' ? 'Child session' : kind === 'terminal' ? 'Terminal' : 'Tool call'}: {label}</span>
+          {kind !== 'subagent' && cancellable && <BackgroundStop kind={kind} id={id} label={label} />}
+          {branch && <button type="button" aria-label={`Stop branch: ${label}`} className="shrink-0 cursor-pointer text-failure hover:underline"
+            onClick={() => dispatch({ type: 'cancelChildBranchRequested', id })}>Stop branch</button>}
+          {branch && branch.cancellable < branch.active && <span>{branch.cancellable} of {branch.active} active sessions can be stopped directly.</span>}
+        </li>;
+      })}
+    </ul>}
+  </section> : null;
 }
 
 function JumpToEnd({ onClick }: { onClick: () => void }) {
@@ -605,7 +703,11 @@ const ToolCallList = memo(function ToolCallList({ turnId, index, group }: { turn
   const child = use(ChildTranscriptContext);
   const instance = useId();
   const listId = child ? instance : `tc-list-${turnId}-${index}`;
-  const { toolCalls, collapsed } = group;
+  const { toolCalls } = group;
+  const background = useBackgroundWork();
+  const override = useTranscript((state) => state.toolGroupOverrides.get(`${turnId}:${toolCalls[0]?.toolCallId ?? ''}`));
+  const active = background?.items.some((item) => !item.ended && toolCalls.some((call) => belongsToCall(item, call)));
+  const collapsed = override ?? (group.collapsed && !active);
   const count = toolCalls.length;
   return (
     <div className="turn-tools my-0.5 flex flex-col gap-0.5 border-l-2 border-border pl-2.5">
@@ -614,7 +716,7 @@ const ToolCallList = memo(function ToolCallList({ turnId, index, group }: { turn
         className="turn-tools-summary flex cursor-pointer items-center gap-1.5 py-0.5 text-xs text-muted-foreground select-none hover:text-foreground focus-visible:outline-1 focus-visible:outline-ring"
         aria-expanded={!collapsed}
         aria-controls={listId}
-        onClick={() => dispatch({ type: 'toolCallsToggled', turnId, part: index })}
+        onClick={() => dispatch({ type: 'toolCallsToggled', turnId, part: index, collapsed: !collapsed })}
       >
         <Chevron direction={collapsed ? 'right' : 'down'} />
         {`${count} tool call${count === 1 ? '' : 's'}`}
@@ -635,10 +737,14 @@ const ToolCallView = memo(function ToolCallView({ turnId, call }: { turnId: Entr
   const child = use(ChildTranscriptContext);
   const identity = useTranscript((state) => child ? undefined : state.projection?.target);
   const title = call.title || 'Tool Call';
-  const StatusIcon = statusIcon[call.status];
+  const background = useBackgroundWork();
+  const active = background?.items.filter((item) => !item.ended && belongsToCall(item, call));
+  const stops = active?.filter((item) => item.cancellable);
+  const status = active?.length ? 'running' : call.status;
+  const StatusIcon = statusIcon[status];
   return (
-    <details
-      className={toolCallFrame}
+    <div className={stops?.length ? 'flex items-start gap-2' : 'contents'}><details
+      className={stops?.length ? `${toolCallFrame} min-w-0 flex-1` : toolCallFrame}
       id={child ? undefined : `tc-${call.toolCallId}`}
       open={call.open}
       onToggle={(event) =>
@@ -650,19 +756,19 @@ const ToolCallView = memo(function ToolCallView({ turnId, call }: { turnId: Entr
         data-vscode-context={!child && commandSource !== undefined ? commandOutputContext(commandSource, identity, call.toolCallId, title) : undefined}
       >
         <span
-          className={`tc-icon ${call.status} inline-flex size-3.5 flex-none items-center justify-center ${statusColor[call.status]}`}
+          className={`tc-icon ${status} inline-flex size-3.5 flex-none items-center justify-center ${statusColor[status]}`}
           aria-hidden="true"
         >
           <StatusIcon
             size={14}
-            className={call.status === 'running' ? 'animate-pulse motion-reduce:animate-none' : undefined}
+            className={status === 'running' ? 'animate-pulse motion-reduce:animate-none' : undefined}
           />
         </span>
-        <span className="sr-only">{`${statusLabel[call.status]}: `}</span>
+        <span className="sr-only">{`${statusLabel[status]}: `}</span>
         <span className={`tc-title min-w-0 flex-1 ${call.open ? 'whitespace-pre-wrap wrap-anywhere' : 'truncate'}`}>{title}</span>
       </summary>
       {call.open && <ToolCallBody call={call} identity={identity} title={title} />}
-    </details>
+    </details>{stops?.map(({ kind, id, label }) => kind !== 'subagent' && <BackgroundStop key={`${kind}:${id}`} kind={kind} id={id} label={label} inline />)}</div>
   );
 });
 

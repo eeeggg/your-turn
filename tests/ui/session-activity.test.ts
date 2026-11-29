@@ -4,12 +4,14 @@ import {
   activeChildSessions,
   yourTurnContainerControl,
   chooseAgentAction,
+  chatBackgroundWork,
   chatStop,
   chatTranscript,
   chatTranscriptScroll,
   chatUserMessages,
   chatViewTitle,
   childTranscript,
+  jumpToEnd,
   promptInput,
   queuedPrompts,
   sessionTabs
@@ -17,6 +19,86 @@ import {
 import { expect, test } from '@tests/ui/window';
 
 test.use({ agentVersion: 'v2' });
+
+test('follows four background suites and their successive root replies without a new prompt', async ({ window, workspace }) => {
+  await yourTurnContainerControl(window).click();
+  await chooseAgentAction(window, 'fake-v2', 'New Session');
+  const prompt = promptInput(window);
+  await prompt.fill(`background-suites ${workspace}`);
+  await prompt.press('Enter');
+  const scroll = chatTranscriptScroll(window);
+  const transcript = chatTranscript(window);
+  const bottom = async () => scroll.evaluate((pane) => ({ following: pane.dataset['following'],
+    distance: Math.round(pane.scrollHeight - pane.clientHeight - pane.scrollTop) }));
+  await expect(transcript.getByText('Ready to launch suites.', { exact: true })).toBeInViewport();
+  await expect.poll(() => bottom().then(({ distance }) => distance)).toBeLessThanOrEqual(2);
+  await expect(scroll).toHaveAttribute('data-following', 'true');
+  await writeFile(join(workspace, 'suites-start.trigger'), 'start');
+  const lastCall = transcript.getByText('Desktop suite', { exact: true });
+  await expect(lastCall).toBeInViewport();
+  await scroll.evaluate((pane) => { pane.scrollTop -= 400; });
+  await expect(scroll).toHaveAttribute('data-following', 'false');
+  await jumpToEnd(window).click();
+  await expect.poll(async () => (await bottom()).distance).toBeLessThanOrEqual(1);
+  await writeFile(join(workspace, 'suites-detach.trigger'), 'detach');
+  const background = chatBackgroundWork(window);
+  await expect(background).toContainText('4 terminals');
+  await expect(transcript.getByRole('button', { name: '4 tool calls' })).toHaveAttribute('aria-expanded', 'true');
+  await expect.soft.poll(async () => (await bottom()).distance, { message: 'Bottom before the launch reply' }).toBeLessThanOrEqual(2);
+  await writeFile(join(workspace, 'suites-reply.trigger'), 'reply');
+  await expect(transcript.getByText('All four test suites are running in the background now.', { exact: true })).toBeInViewport();
+  await expect(chatStop(window)).toBeDisabled();
+  await expect.poll(async () => (await bottom()).distance, { message: 'Bottom after starting the four suites' }).toBeLessThanOrEqual(2);
+  await expect(scroll).toHaveAttribute('data-following', 'true');
+
+  for (const [index, suite] of ['Unit suite', 'Webview suite', 'Integration suite', 'Desktop suite'].entries()) {
+    await writeFile(join(workspace, `suite-${index}.trigger`), 'finish');
+    const reply = transcript.getByText(`${suite} passed.`, { exact: true });
+    await expect(reply).toBeVisible();
+    await expect(chatStop(window)).toBeDisabled();
+    if (index === 3) {
+      await expect(background).toHaveCount(0);
+      await expect(transcript.getByRole('button', { name: '4 tool calls' })).toHaveAttribute('aria-expanded', 'false');
+    }
+    await expect(scroll).toHaveAttribute('data-following', 'true');
+    await expect.poll(async () => (await bottom()).distance, { message: `Bottom after ${suite} replied` }).toBeLessThanOrEqual(2);
+    await expect(reply).toBeInViewport();
+  }
+});
+
+test('keeps the root Reading position as background work appears and ends', async ({ window, workspace }) => {
+  await yourTurnContainerControl(window).click();
+  await chooseAgentAction(window, 'fake-v2', 'New Session');
+  const prompt = promptInput(window);
+  await prompt.fill(`background-suites ${workspace}`);
+  await prompt.press('Enter');
+  const scroll = chatTranscriptScroll(window);
+  const transcript = chatTranscript(window);
+  const background = chatBackgroundWork(window);
+  await expect(transcript.getByText('Ready to launch suites.', { exact: true })).toBeInViewport();
+  await writeFile(join(workspace, 'suites-start.trigger'), 'start');
+  await expect(transcript.getByText('Desktop suite', { exact: true })).toBeInViewport();
+
+  await scroll.hover();
+  await window.mouse.wheel(0, -600);
+  await expect(scroll).toHaveAttribute('data-following', 'false');
+  const position = () => scroll.evaluate((pane) => pane.scrollTop);
+  const readingPosition = await position();
+  await writeFile(join(workspace, 'suites-detach.trigger'), 'detach');
+  await expect(background).toContainText('4 terminals');
+  await writeFile(join(workspace, 'suites-reply.trigger'), 'reply');
+  await expect(transcript.getByText('All four test suites are running in the background now.', { exact: true })).toBeVisible();
+  expect(await position()).toBe(readingPosition);
+
+  for (const [index, suite] of ['Unit suite', 'Webview suite', 'Integration suite', 'Desktop suite'].entries()) {
+    await writeFile(join(workspace, `suite-${index}.trigger`), 'finish');
+    await expect(transcript.getByText(`${suite} passed.`, { exact: true })).toBeVisible();
+  }
+  await expect(background).toHaveCount(0);
+  await expect(transcript.getByRole('button', { name: '4 tool calls' })).toHaveAttribute('aria-expanded', 'false');
+  await expect(scroll).toHaveAttribute('data-following', 'false');
+  expect(await position()).toBe(readingPosition);
+});
 
 test('subagent row variants align their icons, titles, and Open buttons', async ({ window }) => {
   await yourTurnContainerControl(window).click();

@@ -165,6 +165,14 @@ function renderChatView(retained = false) {
           sourceId: registration.agentId }, state === 'idle' ? { kind: 'foreground', state, stopReason: 'end_turn' } : { kind: 'foreground', state }, time, () => true);
       });
     },
+    childToolCall: (childId: string, toolCallId: string, status: 'running' | 'completed' = 'running') => {
+      const registration = runtime?.sessions.session;
+      if (!runtime || !registration) { throw new Error('Missing retained session'); }
+      act(() => {
+        runtime.sessions.retained.acceptChild({ identity: { configuredName: registration.agentName, sessionId: childId },
+          sourceId: registration.agentId }, { kind: 'toolCall', toolCallId, status }, time, () => true);
+      });
+    },
     childStop: (childId: string) => {
       const registration = runtime?.sessions.session;
       if (!runtime || !registration) { throw new Error('Missing retained session'); }
@@ -174,14 +182,14 @@ function renderChatView(retained = false) {
         runtime.sessions.retained.acceptChild(origin, { kind: 'foreground', state: 'idle', stopReason: 'cancelled' }, time, () => true);
       });
     },
-    child: (parentId: string, childId: string, title: string, text: string) => {
+    child: (parentId: string, childId: string, title: string, text: string, cancellable = false) => {
       if (!runtime) { throw new Error('Missing retained session'); }
       const { sessions } = runtime;
       const registration = sessions.session;
       if (!registration) { throw new Error('Missing retained session'); }
       const origin = (sessionId: string) => ({ identity: { configuredName: registration.agentName, sessionId }, sourceId: registration.agentId });
       act(() => {
-        const announcement = { kind: 'childSession' as const, childId, title };
+        const announcement = { kind: 'childSession' as const, childId, title, cancellable };
         if (parentId === SESSION_ID) { sessions.retained.accept(registration, announcement, time); }
         else { sessions.retained.acceptChild(origin(parentId), announcement, time, () => true); }
         sessions.retained.acceptChild(origin(childId), { kind: 'agentText', messageId: null, text }, time, () => true);
@@ -199,11 +207,152 @@ function renderChatView(retained = false) {
     thought: (text: string) => send({ type: 'thoughtText', messageId: null, text }),
     toolCall: (report: ToolCallReport) => send({ type: 'toolCall', ...report }),
     takePosted: () => posted.splice(0),
+    backgroundTool: (update?: 'complete' | 'group' | 'terminalExit') => {
+      const registration = runtime?.sessions.session;
+      if (!runtime || !registration) { throw new Error('Missing retained session'); }
+      act(() => {
+        if (update === 'terminalExit') {
+          runtime.sessions.retained.accept(registration, { kind: 'terminal', terminalId: 'watch', exitStatus: { exitCode: 0, signal: null } }, time);
+          return;
+        }
+        if (update === 'complete') {
+          runtime.sessions.retained.accept(registration, { kind: 'toolCall', toolCallId: 'watch', status: 'completed' }, time);
+          return;
+        }
+        if (update === 'group') {
+          for (const id of ['one', 'two', 'three']) {
+            runtime.sessions.retained.accept(registration, { kind: 'toolCall', toolCallId: id, status: 'completed' }, time);
+          }
+          runtime.sessions.retained.accept(registration, { kind: 'toolCall', toolCallId: 'watch', title: 'Watch files', status: 'completed', content: [{ kind: 'terminal', terminalId: 'watch' }] }, time);
+          runtime.sessions.retained.accept(registration, { kind: 'terminal', terminalId: 'watch', cancellable: true }, time);
+        } else {
+          runtime.sessions.retained.accept(registration, { kind: 'toolCall', toolCallId: 'watch', title: 'Watch files', status: 'pending', cancellable: true }, time);
+        }
+        runtime.sessions.retained.accept(registration, { kind: 'foreground', state: 'idle', background: [{ kind: update === 'group' ? 'terminal' : 'tool_call', id: 'watch' }] }, time);
+      });
+    },
+    background: (background?: readonly ('terminal' | 'tool_call' | 'subagent' | 'other')[], sessionId = SESSION_ID) => {
+      const registration = runtime?.sessions.session;
+      if (!runtime || !registration) { throw new Error('Missing retained session'); }
+      const update = { kind: 'foreground', state: 'idle', ...(background ? { background: background.map((kind, index) =>
+        kind === 'other' ? { kind } : { kind, id: `item-${index}` }) } : {}) } as const;
+      act(() => {
+        if (sessionId === SESSION_ID) { runtime.sessions.retained.accept(registration, update, time); }
+        else { runtime.sessions.retained.acceptChild({ identity: { configuredName: registration.agentName, sessionId },
+          sourceId: registration.agentId }, update, time, () => true); }
+      });
+    },
+    cancelChildBranch: runtime?.sessions.cancelChildBranch,
     takeComposerEdits: () => composerEdits.splice(0),
   };
 }
 
 const retainedQueueView = () => renderChatView(true);
+
+it('pins the latest reported background work above the scroll pane while the root is idle', () => {
+  const chat = renderChatView(true);
+  chat.connect();
+  expect(screen.queryByText(/^Background work:/)).toBeNull();
+  chat.background(['terminal', 'tool_call', 'subagent', 'subagent', 'other']);
+  const summary = screen.getByText('Background work: 1 terminal, 1 tool call, 2 child sessions, 1 other item');
+  expect(document.querySelector('#transcriptScroll')?.contains(summary)).toBe(false);
+  const scroll = document.querySelector('#transcriptScroll');
+  if (!scroll) { throw new Error('Missing transcript scroll pane'); }
+  expect(summary.compareDocumentPosition(scroll) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Cancel current turn' }).disabled).toBe(true);
+  expect(screen.queryByRole('region', { name: 'Active child sessions' })).toBeNull();
+  chat.background(['tool_call']);
+  expect(screen.getByText('Background work: 1 tool call')).toBeTruthy();
+  chat.background([]);
+  expect(screen.queryByText(/^Background work:/)).toBeNull();
+  chat.background(['terminal']);
+  chat.background();
+  expect(screen.queryByText(/^Background work:/)).toBeNull();
+});
+
+it('offers the same item stop in the panel and on its tool call row', () => {
+  const chat = renderChatView(true);
+  chat.connect();
+  chat.backgroundTool();
+  const stops = screen.getAllByRole('button', { name: 'Stop Watch files' });
+  expect(stops).toHaveLength(2);
+  expect(stops.map((stop) => stop.textContent)).toEqual(['Stop', '']);
+  chat.takePosted();
+  for (const stop of stops) { fireEvent.click(stop); }
+  expect(chat.takePosted().filter(({ type }) => type === 'cancelBackgroundWork')).toEqual(Array.from({ length: 2 }, () => ({
+    type: 'cancelBackgroundWork', target: chat.target(), kind: 'tool_call', id: 'watch',
+  })));
+  expect(screen.getByRole('region', { name: 'Background work' }).textContent).toContain('Watch files');
+  chat.backgroundTool('complete');
+  expect(screen.queryByRole('button', { name: 'Stop Watch files' })).toBeNull();
+});
+
+it.each([false, true])('keeps a completed group expanded while its background terminal is live (manual toggle: %s)', (manual) => {
+  const chat = renderChatView(true);
+  chat.connect();
+  chat.backgroundTool('group');
+  chat.send({ type: 'promptEnd' });
+  const group = screen.getByRole('button', { name: '4 tool calls' });
+  expect(group.getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('Watch files', { exact: true }).closest('summary')?.querySelector('.animate-pulse')).not.toBeNull();
+  if (manual) {
+    fireEvent.click(group);
+    expect(group.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(group);
+    expect(group.getAttribute('aria-expanded')).toBe('true');
+  }
+  if (manual) { chat.background([]); }
+  else { chat.backgroundTool('terminalExit'); }
+  expect(group.getAttribute('aria-expanded')).toBe(String(manual));
+});
+
+it('shows only the inspected session’s background work and restores the parent summary on Back', () => {
+  const chat = renderChatView(true);
+  chat.connect();
+  chat.child(SESSION_ID, 'child', 'Child', 'Child transcript text');
+  chat.child('child', 'nested', 'Nested', 'Nested transcript text');
+  chat.background(['subagent']);
+  chat.background(['terminal', 'terminal'], 'child');
+  chat.background(['tool_call'], 'nested');
+  fireEvent.click(screen.getByRole('button', { name: 'Open child transcript' }));
+  const inspection = () => screen.getByRole('region', { name: 'Child transcript' });
+  expect(inspection().textContent).toContain('Background work: 2 terminals');
+  fireEvent.click(screen.getByRole('button', { name: 'Open child transcript' }));
+  expect(inspection().textContent).toContain('Background work: 1 tool call');
+  chat.background(['other'], 'nested');
+  expect(inspection().textContent).toContain('Background work: 1 other item');
+  chat.background(undefined, 'nested');
+  expect(inspection().textContent).not.toContain('Background work:');
+  fireEvent.click(screen.getByRole('button', { name: /back/i }));
+  expect(inspection().textContent).toContain('Background work: 2 terminals');
+  fireEvent.click(screen.getByRole('button', { name: /back/i }));
+  expect(screen.getByText('Background work: 1 child session')).toBeTruthy();
+});
+
+it('offers Stop for an eligible branch without enabling Root Stop or stopping the branch optimistically', () => {
+  const chat = renderChatView(true);
+  chat.connect();
+  chat.child(SESSION_ID, 'coordinator', 'Coordinator', 'Coordinator transcript');
+  chat.child('coordinator', 'worker', 'Worker', 'Worker transcript', true);
+  chat.child('coordinator', 'other', 'Other worker', 'Other transcript');
+  chat.childActivity('worker', 'running');
+  chat.childActivity('other', 'running');
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Cancel current turn' }).disabled).toBe(true);
+  const stop = screen.getByRole('button', { name: 'Stop branch: Coordinator' });
+  expect(stop.getAttribute('aria-describedby')).toBeTruthy();
+  expect(screen.getByText('1 of 2 active sessions can be stopped directly.')).toBeTruthy();
+  fireEvent.click(stop);
+  expect(chat.takePosted()).toContainEqual({ type: 'cancelChildBranch', target: chat.target(), childId: 'coordinator' });
+  expect(chat.cancelChildBranch).toHaveBeenCalledWith(chat.target(), SESSION_ID, 'coordinator');
+  expect(screen.getByText('Coordinator · 2 descendants working')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Coordinator — Active descendants · 2 descendants working' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Stop branch: Worker' }));
+  expect(chat.cancelChildBranch).toHaveBeenLastCalledWith(chat.target(), 'coordinator', 'worker');
+  fireEvent.click(screen.getByRole('button', { name: /back/i }));
+  chat.childActivity('worker', 'idle');
+  expect(screen.queryByRole('button', { name: 'Stop branch: Coordinator' })).toBeNull();
+  expect(screen.getByText('Coordinator · 1 descendant working')).toBeTruthy();
+});
 
 it('holds a running child outside the parent scroll pane and releases it only on the child stop', () => {
   const chat = renderChatView(true);
@@ -276,6 +425,38 @@ it('releases the coordinator once while rolling up working and needs-action desc
   expect(screen.queryByRole('region', { name: 'Active child sessions' })).toBeNull();
   expect(screen.getAllByRole('button', { name: 'Coordinate audit — Turn ended' })).toEqual([released]);
   expect(screen.queryByRole('button', { name: 'Coordinate audit — Finished' })).toBeNull();
+});
+
+it('counts distinct calls across a branch and freezes the total on each release', () => {
+  const chat = renderChatView(true);
+  chat.connect();
+  chat.child(SESSION_ID, 'coordinator', 'Coordinate audit', 'Coordinator transcript');
+  chat.child('coordinator', 'worker', 'Audit tests', 'Worker transcript');
+  chat.child('worker', 'deep', 'Inspect fixtures', 'Deep transcript');
+  chat.child(SESSION_ID, 'sibling', 'Separate branch', 'Sibling transcript');
+  chat.childActivity('coordinator', 'running');
+  chat.childActivity('deep', 'running');
+  chat.childActivity('sibling', 'running');
+  const held = () => screen.getByRole('region', { name: 'Active child sessions' });
+  expect(held().textContent).not.toContain('0 tool calls');
+  chat.childToolCall('coordinator', 'shared');
+  expect(held().textContent).toContain('1 tool call');
+  chat.childToolCall('coordinator', 'shared', 'completed');
+  chat.childToolCall('deep', 'shared');
+  chat.childToolCall('sibling', 'shared');
+  expect(held().textContent).toContain('Coordinate audit · 1 descendant working · 2 tool calls');
+  chat.childActivity('coordinator', 'idle');
+  chat.childToolCall('deep', 'later');
+  expect(held().textContent).toContain('Coordinate audit · 1 descendant working · 3 tool calls');
+  const first = screen.getByRole('button', { name: 'Coordinate audit — Turn ended · 2 tool calls' });
+  chat.childActivity('deep', 'idle');
+  expect(held().textContent).not.toContain('Coordinate audit');
+  chat.childActivity('coordinator', 'running');
+  expect(held().textContent).toContain('Coordinate audit · 3 tool calls');
+  chat.childToolCall('coordinator', 'new work');
+  chat.childActivity('coordinator', 'idle');
+  expect(screen.getByRole('button', { name: 'Coordinate audit — Turn ended · 2 tool calls' })).toBe(first);
+  expect(screen.getByRole('button', { name: 'Coordinate audit — Finished · 4 tool calls' })).toBeTruthy();
 });
 
 it('restores Reading position and focuses the transcript if the released child row is offscreen', () => {

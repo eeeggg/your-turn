@@ -209,14 +209,17 @@ export type ChildActivity =
   | { state: 'idle'; stopReason: string | null }
   | { state: 'running' | 'requiresAction' | 'unknown' };
 
+export interface BackgroundWorkTarget { readonly kind: 'terminal' | 'tool_call'; readonly id: string }
+export type BackgroundWorkItem = BackgroundWorkTarget | { readonly kind: 'subagent'; readonly id: string } | { readonly kind: 'other' };
+
 /**
  * Something new or changed in a session; what has no place here is dropped by the driver. Discriminated by `kind`,
  * not the webview messages' `type`, so an update cannot be posted to the webview as it is.
  */
 export type SessionUpdate =
-  | { kind: 'foreground'; state: ForegroundState; outcome?: 'cancelled' | 'failed'; stopReason?: string }
-  | { kind: 'childSession'; childId: string; title?: string | null; activity?: ChildActivity | null }
-  | { kind: 'activityUnknown' }
+  | { kind: 'foreground'; state: ForegroundState; outcome?: 'cancelled' | 'failed'; stopReason?: string; background?: readonly BackgroundWorkItem[] }
+  | { kind: 'childSession'; childId: string; title?: string | null; activity?: ChildActivity | null; cancellable?: boolean; background?: readonly BackgroundWorkItem[] }
+  | { kind: 'activityUnknown'; background?: readonly BackgroundWorkItem[] }
   | { kind: 'replayComplete' }
   | { kind: 'sessionMessage'; messageId: string; senderId?: string | null; recipientId?: string | null; text?: string }
   | { kind: 'sessionMessageChunk'; messageId: string; text: string }
@@ -237,7 +240,7 @@ export type SessionUpdate =
   /** The whole text of a prompt that a load replays, replacing what the prompt with this ID had. */
   | { kind: 'promptMessage'; messageId: string; text: string }
   /** A tool call, new or changed; what it leaves out stays as it was. */
-  | { kind: 'toolCall'; toolCallId: string; title?: string; toolKind?: ToolKind; status?: ToolCallStatus; content?: ToolCallContent[] }
+  | { kind: 'toolCall'; toolCallId: string; title?: string; toolKind?: ToolKind; status?: ToolCallStatus; content?: ToolCallContent[]; cancellable?: boolean }
   /**
    * An agent-owned terminal, new or changed: a field left out stays as it was, and null clears it. `output` replaces
    * every byte the terminal had; an exit status, even of two nulls, means its command ended.
@@ -249,6 +252,7 @@ export type SessionUpdate =
     cwd?: string | null;
     output?: Uint8Array | null;
     exitStatus?: TerminalExitStatus | null;
+    cancellable?: boolean;
   }
   /** Bytes added to the end of an agent-owned terminal's output. */
   | { kind: 'terminalOutput'; terminalId: string; data: Uint8Array }
@@ -425,7 +429,8 @@ export interface AcpDriver {
   resumeSession(sessionId: string, roots: SessionRoots): Promise<SessionState>;
   /** Resolves when the turn ends. */
   prompt(sessionId: string, prompt: PromptPart[]): Promise<{ stopReason: string | null }>;
-  cancel(sessionId: string): Promise<void>;
+  cancel(sessionId: string, target?: 'child'): Promise<void>;
+  cancelBackgroundWork?(sessionId: string, target: BackgroundWorkTarget): Promise<void>;
   setMode(sessionId: string, modeId: string): Promise<void>;
   /** The session's full set of config options after the change, or null when the agent returned none. */
   setConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<ConfigOption[] | null>;
