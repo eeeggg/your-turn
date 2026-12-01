@@ -43,7 +43,9 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 function setup(initial: RootState = initialState) {
   const posted: WebviewToExtensionMessage[] = [];
   const store = createStore(initial, update, (message: WebviewToExtensionMessage) => posted.push(message));
-  render(<StoreContext value={store}><Questions><div aria-label="Queued prompts">Queued</div><InputArea /></Questions></StoreContext>);
+  render(<StoreContext value={store}>
+    <Questions /><div aria-label="Queued prompts">Queued</div><InputArea />
+  </StoreContext>);
   const content = new ContentProjection();
   const send = (action: Action) => act(() => {
     const state = store.getSnapshot();
@@ -86,7 +88,6 @@ describe('question surface', () => {
       ['Two elicitations are awaiting your response', '14'],
       ['Previous elicitation', '14'],
       ['Next elicitation', '14'],
-      ['Collapse elicitations', '14'],
       ['Session usage', '12'],
     ] as const) {
       const icon = screen.getByRole('button', { name: label }).querySelector('svg');
@@ -239,7 +240,7 @@ describe('question surface', () => {
     notification.focus();
     fireEvent.click(notification, { detail: 1 });
     const region = screen.getByRole('region', { name: 'Elicitations' });
-    expect(region.className).toContain('absolute');
+    expect(region.className).not.toMatch(/\b(absolute|fixed)\b/);
     expect(fireEvent.keyDown(document.activeElement ?? region, { key: 'Escape' })).toBe(false);
     expect(document.activeElement).toBe(view.prompt);
     expect([view.prompt.value, view.prompt.selectionStart, view.prompt.selectionEnd]).toEqual(['unfinished prompt', 2, 7]);
@@ -278,22 +279,21 @@ describe('question surface', () => {
     expect(screen.queryByRole('button', { name: /awaiting your response/ })).toBeNull();
   });
 
-  it('makes usage and questions mutually exclusive and preserves drafts when either expansion closes', () => {
+  it('opens usage over open elicitations without closing them and preserves drafts when the elicitations collapse', () => {
     const view = setup();
     view.connect();
     view.send({ type: 'usage', usage: { used: 1, size: 2, cost: null } });
     const usage = screen.getByRole('button', { name: 'Session usage' });
     fireEvent.click(usage);
     view.arrive();
-    expect(screen.queryByRole('region', { name: 'Session usage details' })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Session usage details' })).toBeDefined();
     fireEvent.change(screen.getByLabelText('Written answer'), { target: { value: 'draft' } });
     fireEvent.click(usage);
-    expect(screen.queryByRole('region', { name: 'Elicitations' })).toBeNull();
+    fireEvent.click(usage);
+    expect(screen.getByRole('region', { name: 'Elicitations' })).toBeDefined();
     expect(screen.getByRole('region', { name: 'Session usage details' })).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: 'An elicitation is awaiting your response' }));
-    expect(screen.queryByRole('region', { name: 'Session usage details' })).toBeNull();
     expect(screen.getByLabelText<HTMLInputElement>('Written answer').value).toBe('draft');
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse elicitations' }));
+    fireEvent.click(screen.getByRole('button', { name: 'An elicitation is awaiting your response' }));
     expect(screen.queryByRole('region', { name: 'Elicitations' })).toBeNull();
     expect(view.take()).toEqual([{ type: 'questionDraft', target: null, interactionId: 'q1', draft: { text: 'draft', count: 0, enabled: false } }]);
   });

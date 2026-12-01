@@ -8,8 +8,8 @@ const vscodeApi = {
 };
 
 const webviewApi = {
-  name: "@/webview/VsCodeApi",
-  message: "Only Main.tsx posts to the extension; views dispatch events to the store, which posts its outgoing messages.",
+  name: "@/webview/Messaging",
+  message: "Only Main.tsx connects to the extension; views dispatch events to the store, which posts its outgoing messages.",
 };
 
 const jsdiff = {
@@ -242,7 +242,7 @@ export default defineConfig(
       ...restrictImports({ paths: [vscodeApi, webviewApi, jsdiff], patterns: [webviewLayers, acpSdk] }),
       "no-restricted-globals": ["error", {
         name: "acquireVsCodeApi",
-        message: "VS Code allows one call per page; import from @/webview/VsCodeApi instead.",
+        message: "VS Code allows one call per page; only @/webview/Messaging calls it.",
       }],
       "no-restricted-properties": ["error",
         { property: "getState", ...webviewState },
@@ -264,7 +264,7 @@ export default defineConfig(
     rules: restrictImports({ paths: [vscodeApi, jsdiff], patterns: [webviewLayers, acpSdk] }),
   },
   {
-    files: ["src/webview/VsCodeApi.ts"],
+    files: ["src/webview/Messaging.ts"],
     rules: {
       "no-restricted-globals": "off",
       "no-restricted-properties": ["error",

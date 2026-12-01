@@ -1,20 +1,13 @@
-import { use, useId, useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { code } from 'currency-codes';
 import type { SessionUsage } from '@/shared/WebviewMessages';
-import { ExpansionContext } from '@/webview/views/Questions';
 import { Chevron } from '@/webview/views/elements/Chevron';
 
 const tokenFormat = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 21 });
 const costFormat = { minimumFractionDigits: 2, maximumFractionDigits: 2 };
 
 export function Usage({ usage }: { usage: SessionUsage }) {
-  const [localOpen, setLocalOpen] = useState(false);
-  const expansion = use(ExpansionContext);
-  const open = expansion ? expansion.open === 'usage' : localOpen;
-  const setOpen = (value: boolean) => {
-    if (expansion) { if (value || expansion.open === 'usage') { expansion.setOpen(value ? 'usage' : null); } }
-    else { setLocalOpen(value); }
-  };
+  const [open, setOpen] = useState(false);
   const [pointerFocus, setPointerFocus] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -25,7 +18,7 @@ export function Usage({ usage }: { usage: SessionUsage }) {
   const sizeText = tokenFormat.format(size);
   const costText = cost === null ? null : formatSessionCost(cost);
   // Browsers can keep :focus-visible after a pointer click on an already-focused control.
-  const focusStyle = pointerFocus ? 'outline-none' : 'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring';
+  const focusStyle = pointerFocus ? 'outline-none' : 'focus-visible:outline-1 focus-visible:outline-offset-1 focus-visible:outline-ring';
 
   const close = () => {
     setOpen(false);

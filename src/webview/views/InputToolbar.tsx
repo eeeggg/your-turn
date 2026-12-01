@@ -10,6 +10,7 @@ import {
 } from '@/webview/state/Pickers';
 import { useDispatch, useSelector } from '@/webview/views/StoreContext';
 import { Chevron } from '@/webview/views/elements/Chevron';
+import { IconButton } from '@/webview/views/elements/IconButton';
 
 /** The hovered item's element, which the tooltip is placed beside. */
 type Anchor = RefObject<HTMLElement | null>;
@@ -29,15 +30,14 @@ export function InputToolbar() {
         ))}
       </div>
       <span className="toolbar-spacer flex-1" />
-      <button
-        type="button"
+      <IconButton
         aria-label="Cancel current turn"
         disabled={!running}
-        className={`inline-flex size-6 flex-none items-center justify-center rounded-sm focus-visible:outline-2 focus-visible:outline-ring ${running ? 'cursor-pointer text-failure hover:bg-toolbar-hover' : 'text-muted-foreground opacity-40'}`}
+        className={running ? 'text-failure' : 'text-muted-foreground'}
         onClick={() => dispatch({ type: 'cancelTurnRequested' })}
       >
         <CircleStop size={14} aria-hidden="true" />
-      </button>
+      </IconButton>
       <PickerTooltip text={tooltipText(pickers)} hovered={pickers.hovered} anchorRef={anchorRef} />
     </>
   );
@@ -127,7 +127,7 @@ function PickerButton({ pickerId, open, title, label }: PickerButtonProps) {
   return (
     <button
       type="button"
-      className="picker-btn inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] px-2 py-0.5 text-control whitespace-nowrap text-foreground opacity-80 hover:bg-toolbar-hover hover:opacity-100 focus-visible:outline-2 focus-visible:outline-ring"
+      className="picker-btn inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] px-2 py-0.5 text-control whitespace-nowrap text-foreground opacity-80 hover:bg-toolbar-hover hover:opacity-100 focus-visible:outline-1 focus-visible:outline-ring"
       title={title}
       aria-haspopup="menu"
       aria-expanded={open}
@@ -177,7 +177,7 @@ function PickerItem({ itemId, label, description, selected, onChoose, anchorRef 
       role="menuitemradio"
       tabIndex={-1}
       aria-checked={selected}
-      className={`picker-dropdown-item ${selected ? 'selected bg-selected text-selected-foreground' : 'text-popover-foreground hover:bg-hover'} flex cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-control focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-ring`}
+      className={`picker-dropdown-item ${selected ? 'selected bg-selected text-selected-foreground' : 'text-popover-foreground hover:bg-hover'} flex cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-control focus-visible:-outline-offset-1 focus-visible:outline-1 focus-visible:outline-ring`}
       data-value={itemId.value}
       title={description || undefined}
       onClick={(event) => {

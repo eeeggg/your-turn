@@ -11,10 +11,12 @@ import {
   chatUserMessages,
   chatViewTitle,
   childTranscript,
+  composerResizeHandle,
   jumpToEnd,
   promptInput,
   queuedPrompts,
-  sessionTabs
+  sessionTabs,
+  toolOutput
 } from '@tests/ui/workbench';
 import { expect, test } from '@tests/ui/window';
 
@@ -82,13 +84,27 @@ test('keeps the root Reading position as background work appears and ends', asyn
   await scroll.hover();
   await window.mouse.wheel(0, -600);
   await expect(scroll).toHaveAttribute('data-following', 'false');
-  const position = () => scroll.evaluate((pane) => pane.scrollTop);
-  const readingPosition = await position();
+  // The text in view must stay where it is on screen; scrollTop changes as the panel above moves the pane's top edge.
+  const readText = await scroll.evaluate((pane) => {
+    const leaves = [...pane.querySelectorAll('#messages *')].filter((element) => element.childElementCount === 0 && element.textContent.trim());
+    const view = pane.getBoundingClientRect();
+    const unique = leaves.find((element) => {
+      const { top } = element.getBoundingClientRect();
+      return top >= view.top && top < view.bottom && leaves.filter((other) => other.textContent === element.textContent).length === 1;
+    });
+    if (!unique) { throw new Error('No unique text in view'); }
+    return unique.textContent;
+  });
+  const reference = transcript.getByText(readText, { exact: true });
+  await expect(reference).toHaveCount(1);
+  const onScreen = async () => (await reference.boundingBox())?.y;
+  const readingPosition = await onScreen();
+  expect(readingPosition).toBeDefined();
   await writeFile(join(workspace, 'suites-detach.trigger'), 'detach');
   await expect(background).toContainText('4 terminals');
   await writeFile(join(workspace, 'suites-reply.trigger'), 'reply');
   await expect(transcript.getByText('All four test suites are running in the background now.', { exact: true })).toBeVisible();
-  expect(await position()).toBe(readingPosition);
+  expect(await onScreen()).toBe(readingPosition);
 
   for (const [index, suite] of ['Unit suite', 'Webview suite', 'Integration suite', 'Desktop suite'].entries()) {
     await writeFile(join(workspace, `suite-${index}.trigger`), 'finish');
@@ -97,7 +113,114 @@ test('keeps the root Reading position as background work appears and ends', asyn
   await expect(background).toHaveCount(0);
   await expect(transcript.getByRole('button', { name: '4 tool calls' })).toHaveAttribute('aria-expanded', 'false');
   await expect(scroll).toHaveAttribute('data-following', 'false');
-  expect(await position()).toBe(readingPosition);
+  expect(await onScreen()).toBe(readingPosition);
+});
+
+test('keeps Following at the bottom while the user drags the composer taller and back', async ({ window, workspace }) => {
+  await yourTurnContainerControl(window).click();
+  await chooseAgentAction(window, 'fake-v2', 'New Session');
+  const prompt = promptInput(window);
+  await prompt.fill(`background-suites ${workspace}`);
+  await prompt.press('Enter');
+  const scroll = chatTranscriptScroll(window);
+  const transcript = chatTranscript(window);
+  await expect(transcript.getByText('Ready to launch suites.', { exact: true })).toBeInViewport();
+  await writeFile(join(workspace, 'suites-start.trigger'), 'start');
+  const lastCall = transcript.getByText('Desktop suite', { exact: true });
+  await expect(lastCall).toBeInViewport();
+  const distance = () => scroll.evaluate((pane) => Math.round(pane.scrollHeight - pane.clientHeight - pane.scrollTop));
+  await expect.poll(distance).toBeLessThanOrEqual(1);
+  await expect(scroll).toHaveAttribute('data-following', 'true');
+  // Record every value data-following takes during the drag, so a brief switch to Reading cannot go unseen.
+  await scroll.evaluate((pane) => {
+    const seen: (string | undefined)[] = [];
+    new MutationObserver(() => seen.push(pane.dataset['following'])).observe(pane, { attributeFilter: ['data-following'] });
+    Object.assign(pane, { followingSeen: seen });
+  });
+
+  const handle = composerResizeHandle(window);
+  const box = await handle.boundingBox();
+  if (!box) { throw new Error('The composer resize handle has no rendered bounds'); }
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await window.mouse.move(x, y);
+  await window.mouse.down();
+  await window.mouse.move(x, y - 200, { steps: 10 });
+  await window.mouse.move(x, y, { steps: 10 });
+  await window.mouse.up();
+
+  await expect.poll(distance).toBeLessThanOrEqual(1);
+  await expect(scroll).toHaveAttribute('data-following', 'true');
+  expect(await scroll.evaluate((pane) => (pane as HTMLElement & { followingSeen: unknown[] }).followingSeen)).toEqual([]);
+  await expect(lastCall).toBeInViewport();
+});
+
+test('a text selection made while Following starts Reading and keeps the selected text still as content arrives', async ({ window, workspace }) => {
+  await yourTurnContainerControl(window).click();
+  await chooseAgentAction(window, 'fake-v2', 'New Session');
+  const prompt = promptInput(window);
+  await prompt.fill(`background-suites ${workspace}`);
+  await prompt.press('Enter');
+  const scroll = chatTranscriptScroll(window);
+  const transcript = chatTranscript(window);
+  const ready = transcript.getByText('Ready to launch suites.', { exact: true });
+  await expect(ready).toBeInViewport();
+  await expect(scroll).toHaveAttribute('data-following', 'true');
+  await expect.poll(() => scroll.evaluate((pane) => Math.round(pane.scrollHeight - pane.clientHeight - pane.scrollTop))).toBeLessThanOrEqual(1);
+
+  // A scroll up would start Reading by itself, so the selection must be made without one.
+  await scroll.evaluate((pane) => {
+    const scrolls: number[] = [];
+    pane.addEventListener('scroll', () => scrolls.push(pane.scrollTop));
+    Object.assign(pane, { scrollsSeen: scrolls });
+  });
+  await ready.click({ clickCount: 3 });
+  const selected = () => scroll.evaluate((pane) => pane.ownerDocument.getSelection()?.toString() ?? '');
+  await expect.poll(selected).toContain('Ready to launch');
+  await expect(scroll).toHaveAttribute('data-following', 'false');
+  expect(await scroll.evaluate((pane) => (pane as HTMLElement & { scrollsSeen: number[] }).scrollsSeen)).toEqual([]);
+  const selectedAt = (await ready.boundingBox())?.y;
+  expect(selectedAt).toBeDefined();
+
+  await writeFile(join(workspace, 'suites-start.trigger'), 'start');
+  await expect(transcript.getByText('Desktop suite', { exact: true })).toBeVisible();
+  expect((await ready.boundingBox())?.y).toBe(selectedAt);
+  expect(await selected()).toContain('Ready to launch');
+  await expect(scroll).toHaveAttribute('data-following', 'false');
+});
+
+test('a streaming tool output follows its new lines, and holds still while the user reads it, without the transcript', async ({ window, workspace }) => {
+  await yourTurnContainerControl(window).click();
+  await chooseAgentAction(window, 'fake-v2', 'New Session');
+  const prompt = promptInput(window);
+  await prompt.fill(`stream-output ${workspace}`);
+  await prompt.press('Enter');
+  const scroll = chatTranscriptScroll(window);
+  const transcript = chatTranscript(window);
+  await expect(transcript.getByText('Starting the command.', { exact: true })).toBeInViewport();
+  const distance = (pane: typeof scroll) => pane.evaluate((element) => Math.round(element.scrollHeight - element.clientHeight - element.scrollTop));
+  await expect.poll(() => distance(scroll)).toBeLessThanOrEqual(1);
+  await transcript.getByText('Stream output', { exact: true }).click();
+  const output = toolOutput(window, 'stream');
+  await expect(output).toContainText('Output line 40');
+  await expect.poll(() => output.evaluate((pane) => pane.scrollHeight > pane.clientHeight)).toBe(true);
+  await expect.poll(() => distance(output)).toBeLessThanOrEqual(1);
+  await expect.poll(() => distance(scroll)).toBeLessThanOrEqual(1);
+
+  await writeFile(join(workspace, 'output-1.trigger'), 'more');
+  await expect(output).toContainText('Output line 80');
+  await expect.poll(() => distance(output), { message: 'Tool output at its newest line' }).toBeLessThanOrEqual(1);
+
+  // The tool output is taller than this window's transcript, so a hover would scroll the transcript to reveal it.
+  await output.evaluate((pane) => { pane.scrollTop -= 200; });
+  await expect.poll(() => distance(output)).toBeGreaterThan(100);
+  await expect(scroll).toHaveAttribute('data-following', 'true');
+  const reading = await output.evaluate((pane) => pane.scrollTop);
+  await writeFile(join(workspace, 'output-2.trigger'), 'more');
+  await expect(output).toContainText('Output line 120');
+  expect(await output.evaluate((pane) => pane.scrollTop)).toBe(reading);
+  await expect(scroll).toHaveAttribute('data-following', 'true');
+  await expect.poll(() => distance(scroll)).toBeLessThanOrEqual(1);
 });
 
 test('subagent row variants align their icons, titles, and Open buttons', async ({ window }) => {

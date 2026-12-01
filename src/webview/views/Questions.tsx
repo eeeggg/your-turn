@@ -1,26 +1,26 @@
-import { createContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { toWords } from 'to-words/en-US';
 import { questionAnswers, type QuestionsState } from '@/webview/state/Questions';
 import { useDispatch, useSelector, useStore } from '@/webview/views/StoreContext';
 import { Chevron } from '@/webview/views/elements/Chevron';
 
-type Expansion = 'questions' | 'usage' | null;
-export const ExpansionContext = createContext<{ open: Expansion; setOpen: (open: Expansion) => void } | null>(null);
 type Item = QuestionsState['items'][number];
 type Field = Item['question']['fields'][number];
 const controlStyle = 'w-full rounded-sm border-2 border-control-border bg-input px-2.5 py-2 text-input-foreground focus:border-ring focus:outline-1 focus:outline-ring';
 const iconButtonStyle = 'cursor-pointer rounded-sm px-2 py-1 hover:bg-secondary-hover focus-visible:outline-1 focus-visible:outline-ring';
 const buttonStyle = 'cursor-pointer rounded-sm bg-secondary px-2 py-1 text-secondary-foreground hover:bg-secondary-hover focus-visible:outline-1 focus-visible:outline-ring disabled:opacity-40';
 
-export function Questions({ children }: { children: ReactNode }) {
+/** Pending elicitations, docked in the column above the input area so they never cover the transcript. */
+export function Questions() {
   const items = useSelector((state) => state.questions.items);
   const openRequest = useSelector((state) => state.questions.requestedOpen);
   const store = useStore();
-  const [open, setOpen] = useState<Expansion>(null);
+  const [open, setOpen] = useState(false);
   const [current, setCurrent] = useState<string | null>(null);
   const previous = useRef<readonly Item[]>(items);
   const returnFocus = useRef<HTMLElement | null>(null);
   const notification = useRef<HTMLButtonElement>(null);
+  const dock = useRef<HTMLDivElement>(null);
   const surface = useRef<HTMLElement>(null);
   const scrolling = useRef<HTMLDivElement>(null);
   const headings = useRef(new Map<string, HTMLHeadingElement>());
@@ -33,22 +33,22 @@ export function Questions({ children }: { children: ReactNode }) {
   const restoreFocus = () => {
     const target = returnFocus.current;
     returnFocus.current = null;
-    if (target?.isConnected && !target.matches(':disabled') && !surface.current?.contains(target)) {
+    if (target?.isConnected && !target.matches(':disabled') && !dock.current?.contains(target)) {
       target.focus({ preventScroll: true });
       if (document.activeElement === target) { return; }
     }
     notification.current?.focus({ preventScroll: true });
   };
-  const close = () => { restoreFocus(); setOpen(null); };
+  const close = () => { restoreFocus(); setOpen(false); };
   useLayoutEffect(() => store.subscribe(() => {
     const items = store.getSnapshot().questions.items;
     const request = store.getSnapshot().questions.requestedOpen;
     if (request && request !== requestedOpen.current) {
       requestedOpen.current = request;
-      if (open !== 'questions') { rememberFocus(); }
+      if (!open) { rememberFocus(); }
       explicitTarget.current = request.interactionId;
       setCurrent(request.interactionId);
-      setOpen('questions');
+      setOpen(true);
     }
     const focused = document.activeElement;
     const focusedForm = focused instanceof HTMLElement ? focused.closest('form') : null;
@@ -59,17 +59,17 @@ export function Questions({ children }: { children: ReactNode }) {
     previous.current = items;
     if (items.length === 0) {
       if (focusAfterRemoval.current) { restoreFocus(); }
-      if (open === 'questions') { setOpen(null); }
-    } else if (wasEmpty && open !== 'questions' && !document.hidden && document.activeElement?.id !== 'promptInput') {
+      if (open) { setOpen(false); }
+    } else if (wasEmpty && !open && !document.hidden && document.activeElement?.id !== 'promptInput') {
       rememberFocus();
       setCurrent(items[0]?.question.interactionId ?? null);
-      setOpen('questions');
+      setOpen(true);
     }
   }), [store, open, current]);
 
   useLayoutEffect(() => {
     const target = explicitTarget.current;
-    if (open === 'questions' && target) {
+    if (open && target) {
       explicitTarget.current = null;
       const heading = headings.current.get(target);
       if (heading && scrolling.current) {
@@ -80,14 +80,14 @@ export function Questions({ children }: { children: ReactNode }) {
   }, [items, open, openRequest]);
 
   useLayoutEffect(() => {
-    if (open === 'questions' && focusAfterRemoval.current) {
+    if (open && focusAfterRemoval.current) {
       focusAfterRemoval.current = false;
       headings.current.values().next().value?.focus({ preventScroll: true });
     }
   }, [items, open]);
 
   useLayoutEffect(() => {
-    if (open === 'questions') {
+    if (open) {
       if (surface.current?.contains(document.activeElement)) { return; }
       const first = headings.current.entries().next().value;
       if (first) { first[1].focus({ preventScroll: true }); }
@@ -101,63 +101,66 @@ export function Questions({ children }: { children: ReactNode }) {
       setCurrent(id);
     }
   };
+  if (items.length === 0) { return null; }
   return (
-    <ExpansionContext value={{ open, setOpen }}>
-      <div id="questionAnchor" className="question-anchor relative flex flex-none flex-col">
-        {items.length > 0 && <button
+    <div
+      ref={dock}
+      id="elicitations"
+      className="question-dock mx-3 mt-2 mb-2 flex max-h-[50vh] flex-none flex-col rounded-md border border-control-border border-l-3 border-l-link bg-muted text-foreground"
+      onKeyDown={(event) => {
+        if (open && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
+      }}
+    >
+      <div className="flex flex-none items-center gap-2 pr-2">
+        <button
           ref={notification}
           type="button"
-          aria-expanded={open === 'questions'}
-          aria-controls={open === 'questions' ? detailsId : undefined}
-          className="question-notification mx-3 mt-2 mb-2 flex cursor-pointer items-center gap-3 rounded-md border border-control-border border-l-3 border-l-link bg-muted px-3 py-2 text-left text-foreground hover:bg-hover focus-visible:outline-2 focus-visible:outline-ring"
+          aria-expanded={open}
+          aria-controls={open ? detailsId : undefined}
+          className="question-notification flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-md px-3 py-2 text-left hover:bg-hover focus-visible:outline-1 focus-visible:outline-ring"
           onPointerDown={rememberFocus}
           onClick={(event) => {
-            if (open === 'questions') { close(); }
-            else { if (event.detail === 0) { rememberFocus(); } setCurrent(items[0]?.question.interactionId ?? null); setOpen('questions'); }
+            if (open) { close(); }
+            else { if (event.detail === 0) { rememberFocus(); } setCurrent(items[0]?.question.interactionId ?? null); setOpen(true); }
           }}
-        ><span className="min-w-0 flex-1">{items.length === 1 ? 'An elicitation is' : `${toWords(items.length, { casing: 'sentence', hyphenate: true })} elicitations are`} awaiting your response</span><Chevron direction={open === 'questions' ? 'down' : 'up'} /></button>}
-        {children}
-        {open === 'questions' && items.length > 0 && <section
-          ref={surface}
-          id={detailsId}
-          aria-label="Elicitations"
-          className="question-surface absolute right-3 bottom-8 left-3 z-100 flex max-h-[min(36rem,60vh)] flex-col rounded-md border border-control-border bg-popover text-popover-foreground shadow-popover"
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
-          }}
-        >
-          <div className="flex flex-none items-center justify-between gap-2 border-b border-border p-2">
-            {items.length > 1 ? <nav aria-label="Elicitation navigation" className="flex items-center gap-2">
-              <button type="button" className={iconButtonStyle} aria-label="Previous elicitation" title="Previous elicitation" onClick={() => {
-                const index = Math.max(0, items.findIndex((item) => item.question.interactionId === current));
-                const target = items[(index - 1 + items.length) % items.length];
-                if (target) { navigate(target.question.interactionId); }
-              }}><Chevron direction="left" /></button>
-              <button type="button" className={iconButtonStyle} aria-label="Next elicitation" title="Next elicitation" onClick={() => {
-                const index = Math.max(0, items.findIndex((item) => item.question.interactionId === current));
-                const target = items[(index + 1) % items.length];
-                if (target) { navigate(target.question.interactionId); }
-              }}><Chevron direction="right" /></button>
-            </nav> : <span className="text-xs text-muted-foreground">Elicitation</span>}
-            <button type="button" className={iconButtonStyle} aria-label="Collapse elicitations" title="Collapse elicitations" onClick={close}><Chevron direction="down" /></button>
-          </div>
-          <div ref={scrolling} aria-label="Pending elicitations" className="min-h-0 overflow-y-auto overscroll-contain p-3" onScroll={() => {
-            const top = scrolling.current?.getBoundingClientRect().top ?? 0;
-            const visible = [...headings.current].find(([, heading]) => heading.getBoundingClientRect().bottom > top);
-            if (visible) { setCurrent(visible[0]); }
-          }}>
-            {items.map((item) => <QuestionForm key={item.question.interactionId} item={item} headingRef={(heading) => {
-              if (heading) { headings.current.set(item.question.interactionId, heading); }
-              else { headings.current.delete(item.question.interactionId); }
-            }} />)}
-          </div>
-        </section>}
+        ><span className="min-w-0 flex-1">{items.length === 1 ? 'An elicitation is' : `${toWords(items.length, { casing: 'sentence', hyphenate: true })} elicitations are`} awaiting your response</span><Chevron direction={open ? 'down' : 'up'} /></button>
+        {open && items.length > 1 && <nav aria-label="Elicitation navigation" className="flex flex-none items-center gap-1">
+          <button type="button" className={iconButtonStyle} aria-label="Previous elicitation" title="Previous elicitation" onClick={() => {
+            const index = Math.max(0, items.findIndex((item) => item.question.interactionId === current));
+            const target = items[(index - 1 + items.length) % items.length];
+            if (target) { navigate(target.question.interactionId); }
+          }}><Chevron direction="left" /></button>
+          <button type="button" className={iconButtonStyle} aria-label="Next elicitation" title="Next elicitation" onClick={() => {
+            const index = Math.max(0, items.findIndex((item) => item.question.interactionId === current));
+            const target = items[(index + 1) % items.length];
+            if (target) { navigate(target.question.interactionId); }
+          }}><Chevron direction="right" /></button>
+        </nav>}
       </div>
-    </ExpansionContext>
+      {open && <section
+        ref={surface}
+        id={detailsId}
+        aria-label="Elicitations"
+        className="question-surface flex min-h-0 flex-col border-t border-border bg-popover text-popover-foreground"
+      >
+        <div ref={scrolling} aria-label="Pending elicitations" className="min-h-0 overflow-y-auto overscroll-contain p-3" onScroll={() => {
+          const top = scrolling.current?.getBoundingClientRect().top ?? 0;
+          const visible = [...headings.current].find(([, heading]) => heading.getBoundingClientRect().bottom > top);
+          if (visible) { setCurrent(visible[0]); }
+        }}>
+          {items.map((item) => <QuestionForm key={item.question.interactionId} item={item} viewport={scrolling} headingRef={(heading) => {
+            if (heading) { headings.current.set(item.question.interactionId, heading); }
+            else { headings.current.delete(item.question.interactionId); }
+          }} />)}
+        </div>
+      </section>}
+    </div>
   );
 }
 
-function QuestionForm({ item, headingRef }: { item: Item; headingRef: (heading: HTMLHeadingElement | null) => void }) {
+function QuestionForm({ item, headingRef, viewport }: {
+  item: Item; headingRef: (heading: HTMLHeadingElement | null) => void; viewport: React.RefObject<HTMLDivElement | null>;
+}) {
   const { question, submitting, errors } = item;
   const dispatch = useDispatch();
   const id = useId();
@@ -167,10 +170,16 @@ function QuestionForm({ item, headingRef }: { item: Item; headingRef: (heading: 
   const wasConfirming = useRef(false);
   const valid = Object.keys(questionAnswers(item).errors).length === 0;
   useLayoutEffect(() => {
-    if (item.confirmingEmpty) { keepEditing.current?.focus(); confirmation.current?.scrollIntoView({ block: 'nearest' }); }
+    if (item.confirmingEmpty) {
+      keepEditing.current?.focus({ preventScroll: true });
+      const block = confirmation.current;
+      // A block taller than the docked viewport shows its question first; its buttons are then reached by scrolling.
+      const fits = !block || !viewport.current || block.getBoundingClientRect().height <= viewport.current.clientHeight;
+      block?.scrollIntoView({ block: fits ? 'nearest' : 'start' });
+    }
     else if (wasConfirming.current && !submitting) { submit.current?.focus(); }
     wasConfirming.current = item.confirmingEmpty;
-  }, [item.confirmingEmpty, submitting]);
+  }, [item.confirmingEmpty, submitting, viewport]);
   return <form data-question-id={question.interactionId} aria-labelledby={id} noValidate className="mb-4 space-y-3 border-b border-border pb-4 last:mb-0 last:border-0" onSubmit={(event) => {
     event.preventDefault();
     dispatch({ type: 'questionSubmitted', interactionId: question.interactionId });

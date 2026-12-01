@@ -38,7 +38,7 @@
   `update(state, action, now)` pure. Views read through `useSelector` with
   selectors returning existing state. Use `useState` only for visual state and
   `useRef`/`useLayoutEffect` for DOM work; do not synchronize state with
-  `useEffect`. Only `Main.tsx` posts through `VsCodeApi.ts`.
+  `useEffect`. Only `Main.tsx` connects to the extension, through `Messaging.ts`.
 
 ## API and Protocol Policy
 

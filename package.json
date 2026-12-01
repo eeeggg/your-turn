@@ -697,7 +697,6 @@
     "react-dom": "^19.3.1",
     "streamdown": "^2.7.1",
     "to-words": "^7.4.1",
-    "use-stick-to-bottom": "^1.1.6",
     "which": "^7.0.0",
     "zod": "^4.6.7"
   },

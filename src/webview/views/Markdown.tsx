@@ -1,6 +1,5 @@
 import { use, useEffect, useState, type ComponentProps } from 'react';
-import Copy from 'lucide-react/icons/copy';
-import Check from 'lucide-react/icons/check';
+import { createPortal } from 'react-dom';
 import {
   defaultComponents,
   defaultRemarkPlugins,
@@ -9,8 +8,8 @@ import {
   type ExtraProps
 } from 'streamdown';
 import { ChildTranscriptContext, useDispatch, useSelector } from '@/webview/views/StoreContext';
+import { CopiedIcon, useCopy } from '@/webview/views/elements/Copy';
 
-export const copyFeedbackDuration = 2000;
 const DefaultLink = defaultComponents.a;
 
 // Its modal opens links with `window.open`, which a webview ignores; a plain link's click goes to VS Code, which opens it.
@@ -152,28 +151,20 @@ function copyable(href: string): boolean {
 }
 
 function CopyLinkButton({ href }: { href: string }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) {
-      return;
-    }
-    const timer = setTimeout(() => setCopied(false), copyFeedbackDuration);
-    return () => clearTimeout(timer);
-  }, [copied]);
-
+  const { copied, announcement, copy } = useCopy();
   return (
-    <button
-      type="button"
-      aria-label="Copy link"
-      title="Copy link"
-      className="ml-0.5 inline-flex cursor-pointer rounded-sm align-middle text-muted-foreground hover:text-foreground focus-visible:outline-1 focus-visible:outline-ring"
-      onClick={() => void navigator.clipboard.writeText(href).then(() => setCopied(true))}
-    >
-      {copied ? (
-        <Check size={12} aria-hidden="true" />
-      ) : (
-        <Copy size={12} aria-hidden="true" />
-      )}
-    </button>
+    <>
+      <button
+        type="button"
+        aria-label="Copy link"
+        title="Copy link"
+        className="ml-0.5 inline-flex cursor-pointer rounded-sm align-middle text-muted-foreground hover:text-foreground focus-visible:outline-1 focus-visible:outline-ring"
+        onClick={() => void copy(href, 'Copied link', 'Could not copy link')}
+      >
+        <CopiedIcon copied={copied} size={12} />
+      </button>
+      {/* Outside the message, whose text Copy message reads. */}
+      {createPortal(<span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</span>, document.body)}
+    </>
   );
 }

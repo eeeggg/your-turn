@@ -435,6 +435,27 @@ async function backgroundSuites(client: AgentContext, sessionId: string, directo
   }
 }
 
+/** A running command whose output grows by forty lines each time the test writes the next `output-N.trigger`. */
+async function streamOutput(client: AgentContext, sessionId: string, directory: string): Promise<void> {
+  const triggers = ['output-1.trigger', 'output-2.trigger'].map((file) => new Promise<void>((resolve) => {
+    const watcher = watch(directory, (_event, name) => {
+      if (name === file) { watcher.close(); resolve(); }
+    });
+  }));
+  const update = (update: SessionUpdate) => client.notify(methods.client.session.update, { sessionId, update });
+  const lines = (part: number) => Array.from({ length: 40 }, (_, index) => `Output line ${part * 40 + index + 1}\n`).join('');
+  await reportState(client, sessionId, { state: 'running' });
+  await say(client, sessionId, `${Array.from({ length: 30 }, (_, index) => `Command setup line ${index + 1}`).join('\n\n')}\n\nStarting the command.`);
+  await update({ sessionUpdate: 'terminal_update', terminalId: 'stream', command: 'Stream output' });
+  await update({ sessionUpdate: 'tool_call_update', toolCallId: 'stream', title: 'Stream output', kind: 'execute', status: 'running',
+    content: [{ type: 'terminal', terminalId: 'stream' }] });
+  await update({ sessionUpdate: 'terminal_output_chunk', terminalId: 'stream', data: Buffer.from(lines(0)).toString('base64') });
+  for (const [index, trigger] of triggers.entries()) {
+    await trigger;
+    await update({ sessionUpdate: 'terminal_output_chunk', terminalId: 'stream', data: Buffer.from(lines(index + 1)).toString('base64') });
+  }
+}
+
 async function withdrawnQuestions(client: AgentContext, sessionId: string, directory: string): Promise<void> {
   const controller = new AbortController();
   const trigger = new Promise<void>((resolve) => {
@@ -587,6 +608,8 @@ agent({ name: 'fake-agent' })
       void say(client, params.sessionId, 'Steering received without cancellation.');
     } else if (text.startsWith('background-suites ')) {
       void backgroundSuites(client, params.sessionId, text.slice('background-suites '.length));
+    } else if (text.startsWith('stream-output ')) {
+      void streamOutput(client, params.sessionId, text.slice('stream-output '.length));
     } else if (text.startsWith('autonomous ')) {
       void autonomousWork(client, params.sessionId, text.slice('autonomous '.length));
     } else if (text === 'url-elicitation') {

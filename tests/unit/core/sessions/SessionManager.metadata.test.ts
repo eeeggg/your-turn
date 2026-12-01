@@ -17,10 +17,14 @@ import * as RetainedContent from '@/core/sessions/Content';
 import { AgentTerminals } from '@/core/AgentTerminals';
 import { PermissionRequests } from '@/core/PermissionRequests';
 import { ElicitationRequests } from '@/core/ElicitationRequests';
+import { StartupRequests } from '@/core/PersistedState';
+import { SessionCommands } from '@/core/sessions/Commands';
+import { SessionStartup } from '@/core/sessions/Startup';
+import { ScriptedUser } from '@tests/unit/core/ScriptedUser';
 import { contentSnapshots, deferred, questionSnapshots } from '@tests/unit/core/ChatViewControllerTestSupport';
 import { contentApplied, initialState, update as updateView } from '@/webview/state/RootState';
 import { promptHistory } from '@/webview/state/Transcript';
-import { fakeAgent, fakeV2Agent, unusedEditor, type AgentScript } from '@tests/unit/core/InProcessAgents';
+import { fakeAgent, fakeV2Agent, unusedEditor, work, type AgentScript } from '@tests/unit/core/InProcessAgents';
 import {
   WORKSPACE,
   FIRST_SESSION,
@@ -150,6 +154,59 @@ describe('SessionManager', () => {
       const completed = posted.reduce((state, message) => updateView(state, structuredClone(message), 0).state, initialState);
       expect(completed.activeSession?.loading).toBe(false);
     } finally { finish(); await load; }
+  });
+
+  it('shows the tab the user selects during a Load, without the loading session\'s replay', async () => {
+    const replaying = deferred<undefined>();
+    const finish = deferred<undefined>();
+    const { manager, connections, chatView, posted, workspace } = setup({ fake: () => fakeAgent({ agentCapabilities: { loadSession: true } })
+      .onRequest(methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+      .onRequest(methods.agent.session.load, async ({ params, client }) => {
+        await client.notify(methods.client.session.update, { sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Replayed second' } } });
+        replaying.resolve(undefined);
+        await finish.promise;
+        return {};
+      }) });
+    let sink: SessionUpdateSink | undefined;
+    const connect = connections.connect.bind(connections);
+    vi.spyOn(connections, 'connect').mockImplementation((name, streams, id, input, closed) => {
+      sink = input;
+      return connect(name, streams, id, input, closed);
+    });
+    manager.on('active-session-changed', () => chatView.notifyActiveSessionChanged());
+    manager.on('session-load-start', (load) => chatView.notifyLoadSessionStart(load));
+    manager.on('session-load-end', (load, ok) => {
+      if (chatView.notifyLoadSessionEnd(load, ok) && ok) { chatView.notifyActiveSessionChanged(); }
+    });
+    const environment = { workspaceRoots: () => work, agentConfigs: () => ({ fake: { command: 'fake' } }), workspaceTarget: () => WORKSPACE };
+    const user = new ScriptedUser();
+    const noRequests = new StartupRequests({ get: () => undefined, update: async () => {} });
+    const startup = new SessionStartup(manager, workspace, environment, noRequests, chatView.sessionTabs);
+    const commands = new SessionCommands(manager, chatView, { unresolvedFileCount: () => 0 }, user, user, () => ['fake'], startup);
+    chatView.setTabNavigation(commands);
+    await manager.newSession('fake');
+    sink?.handleUpdate(FIRST_SESSION, { kind: 'agentMessage', messageId: 'm1', text: 'First transcript' }, 'v1');
+    await chatView.handleMessage({ type: 'ready' });
+    const view = () => posted.reduce((state, message) => updateView(state, structuredClone(message), 0).state, initialState);
+    const shownText = () => view().transcript.entries.flatMap((entry) => entry.kind === 'turn' ? entry.parts : [])
+      .flatMap((part) => part.kind === 'message' ? [part.text] : []);
+    const firstTab = chatView.sessionTabs.snapshot().tabs.find((tab) => tab.sessionId === FIRST_SESSION)?.tabId;
+    if (!firstTab) { throw new Error('Missing first tab'); }
+
+    const opening = commands.open('fake', SECOND_SESSION);
+    let selecting: Promise<void> | undefined;
+    try {
+      await replaying.promise;
+      expect(view().activeSession).toMatchObject({ sessionId: SECOND_SESSION, loading: true });
+      selecting = chatView.handleMessage({ type: 'selectSessionTab', tabId: firstTab });
+    } finally { finish.resolve(undefined); }
+    await opening;
+    await selecting;
+
+    expect(view().activeSession).toMatchObject({ sessionId: FIRST_SESSION, loading: false });
+    expect(view().sessionTabs.selectedTabId).toBe(firstTab);
+    expect(shownText()).toEqual(['First transcript']);
   });
 
   it('reconstructs ready as one projection with controls, activity, content, composer, queue and questions', async () => {

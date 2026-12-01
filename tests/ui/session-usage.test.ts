@@ -32,13 +32,13 @@ test('usage has no pointer focus box and retains keyboard focus and native activ
   await prompt.press('Tab');
   await expect(usage).toBeFocused();
   await expect(usage).toHaveCSS('outline-style', 'solid');
-  await expect(usage).toHaveCSS('outline-width', '2px');
+  await expect(usage).toHaveCSS('outline-width', '1px');
   await usage.press('Enter');
   await expect(details).toBeVisible();
   await usage.press('Tab');
   await expect(details).toBeFocused();
   await expect(details).toHaveCSS('outline-style', 'solid');
-  await expect(details).toHaveCSS('outline-width', '2px');
+  await expect(details).toHaveCSS('outline-width', '1px');
   await window.screenshot({ path: testInfo.outputPath('usage-keyboard-details.png') });
   await details.press('Escape');
   await expect(details).toBeHidden();

@@ -18,6 +18,7 @@ const SESSION_ID = 'ddcb43e9-df3c-4604-8444-be1fb55dcdfa';
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  followingPanes.all.length = 0;
 });
 
 /** A file as the extension sends it; by default one it reported no lines of. */
@@ -31,35 +32,53 @@ const diffFile = (file: Partial<DiffFile> & Pick<DiffFile, 'operation' | 'path'>
   ...file,
 });
 
-// jsdom has no layout to scroll, so the library's part is checked live; this records what the view hands it.
-const stickToBottom = vi.hoisted(() => ({
-  scrollElement: null as HTMLElement | null,
-  contentElement: null as HTMLElement | null,
-  scrollToBottom: vi.fn(),
-  /** Whether the user is at the bottom, which the library decides from their scrolling. */
-  setAtBottom: (_atBottom: boolean): void => {
-    throw new Error('the transcript is not rendered');
+// jsdom has no layout to scroll. The controller's rule has its own tests in Following.test.ts; this records each pane
+// a view hands it and lets a test decide when the user is Following. The transcript's is the one with the spring.
+const followingPanes = vi.hoisted(() => {
+  interface Pane {
+    pane: HTMLElement;
+    content: HTMLElement;
+    spring: boolean;
+    disposed: boolean;
+    /** Whether the user is Following, which the controller decides from their scrolling. */
+    setFollowing: (following: boolean) => void;
+  }
+  return { all: [] as Pane[], follow: vi.fn() };
+});
+vi.mock('@/webview/views/transcript/Following', () => ({
+  createFollowing: (pane: HTMLElement, content: HTMLElement, { spring, onChange }: { spring: boolean; onChange: (following: boolean) => void }) => {
+    let following = true;
+    const record = {
+      pane, content, spring, disposed: false,
+      setFollowing: (value: boolean) => {
+        following = value;
+        onChange(value);
+      },
+    };
+    followingPanes.all.push(record);
+    return {
+      follow: () => {
+        followingPanes.follow();
+        record.setFollowing(true);
+      },
+      get following() { return following; },
+      dispose: () => { record.disposed = true; },
+    };
   },
 }));
-vi.mock('use-stick-to-bottom', async () => {
-  const { useState } = await import('react');
-  return {
-    useStickToBottom: () => {
-      const [isAtBottom, setIsAtBottom] = useState(true);
-      stickToBottom.setAtBottom = setIsAtBottom;
-      return {
-        scrollRef: (element: HTMLElement | null) => {
-          stickToBottom.scrollElement = element;
-        },
-        contentRef: (element: HTMLElement | null) => {
-          stickToBottom.contentElement = element;
-        },
-        isAtBottom,
-        scrollToBottom: stickToBottom.scrollToBottom,
-      };
-    },
-  };
-});
+const livePanes = () => followingPanes.all.filter((pane) => !pane.disposed);
+const transcriptFollowing = {
+  get current() {
+    const [transcript, ...others] = livePanes().filter((pane) => pane.spring);
+    if (!transcript || others.length > 0) { throw new Error('expected one transcript pane'); }
+    return transcript;
+  },
+  get pane() { return this.current.pane; },
+  get content() { return this.current.content; },
+  follow: followingPanes.follow,
+  setFollowing(following: boolean) { this.current.setFollowing(following); },
+};
+const toolOutputFollowing = () => livePanes().filter((pane) => !pane.spring);
 
 type ToolCallReport = Omit<Extract<ContentReport, { type: 'toolCall' }>, 'type'>;
 
@@ -464,7 +483,7 @@ it('restores Reading position and focuses the transcript if the released child r
   chat.connect();
   chat.child(SESSION_ID, 'child', 'Review tests', 'Child transcript');
   chat.childActivity('child', 'running');
-  act(() => stickToBottom.setAtBottom(false));
+  act(() => transcriptFollowing.setFollowing(false));
   const pane = chat.part('#transcriptScroll');
   pane.scrollTop = 120;
   const opener = screen.getByRole('region', { name: 'Active child sessions' }).querySelector('button');
@@ -661,36 +680,83 @@ describe('the chat view', () => {
     expect(record.open).toBe(false);
   });
 
-  it('lays out the tabs, the transcript, the input area and the load overlay in that order', () => {
+  it('lays out the tabs, the transcript with its load overlay, and the input area in that order', () => {
     const { container } = renderChatView();
 
-    expect([...container.querySelectorAll('#parentChat > *, #loadOverlay')].map((child) => child.id)).toEqual(['sessionTabs', 'sessionTabStatus', 'transcript', 'questionAnchor', 'loadOverlay']);
-    expect([...container.querySelector('#questionAnchor')?.children ?? []].map((child) => child.id)).toEqual(['inputArea']);
+    expect([...container.querySelectorAll('#parentChat > *')].map((child) => child.id)).toEqual(['sessionTabs', 'sessionTabStatus', 'transcript', 'inputArea']);
+    expect(container.querySelector('#transcript > #loadOverlay')).not.toBeNull();
   });
 
-  it('gives the library that follows the stream the transcript to scroll and the entries inside it to watch', () => {
+  const elicitation = { interactionId: 'q1', agentName: 'Agent', sessionId: null, message: 'Pick one.', title: 'Settings', description: null, draft: null, fields: [] };
+
+  it('docks open elicitations in the column between the transcript and the input area, not over the transcript', () => {
+    const view = renderChatView();
+    view.connect();
+    view.send({ type: 'questions', questions: [elicitation] });
+
+    const dock = view.part('#elicitations');
+    const surface = screen.getByRole('region', { name: 'Elicitations' });
+    expect([...view.container.querySelectorAll('#parentChat > *')].map((child) => child.id)).toEqual(['sessionTabs', 'sessionTabStatus', 'transcript', 'elicitations', 'inputArea']);
+    expect(dock.contains(screen.getByRole('button', { name: 'An elicitation is awaiting your response' }))).toBe(true);
+    expect(dock.contains(surface)).toBe(true);
+    expect(dock.className).not.toMatch(/\b(absolute|fixed)\b/);
+    expect(surface.className).not.toMatch(/\b(absolute|fixed)\b/);
+  });
+
+  it('opens the session usage details over open elicitations without closing them or losing their order', () => {
+    const view = renderChatView();
+    view.connect();
+    view.send({ type: 'usage', usage: { used: 1, size: 2, cost: null } });
+    const usage = screen.getByRole('button', { name: 'Session usage' });
+    fireEvent.click(usage);
+    expect(screen.queryByRole('region', { name: 'Session usage details' })).not.toBeNull();
+
+    view.send({ type: 'questions', questions: [elicitation] });
+    expect(screen.queryByRole('region', { name: 'Session usage details' })).not.toBeNull();
+    expect(screen.queryByRole('region', { name: 'Elicitations' })).not.toBeNull();
+
+    fireEvent.click(usage);
+    fireEvent.click(usage);
+    expect(screen.queryByRole('region', { name: 'Elicitations' })).not.toBeNull();
+    expect(screen.queryByRole('region', { name: 'Session usage details' })).not.toBeNull();
+  });
+
+  it('gives the controller that follows the stream the transcript to scroll and the entries inside it to watch', () => {
     const view = renderChatView();
 
-    expect(stickToBottom.scrollElement).toBe(view.part('#transcript > #transcriptScroll'));
-    expect(stickToBottom.contentElement).toBe(view.part('#transcriptScroll > #messages'));
+    expect(transcriptFollowing.pane).toBe(view.part('#transcript > #transcriptScroll'));
+    expect(transcriptFollowing.content).toBe(view.part('#transcriptScroll > #messages'));
+  });
+
+  it('marks the transcript with whether the user is Following', () => {
+    const view = renderChatView();
+    const pane = view.part('#transcriptScroll');
+    expect(pane.dataset['following']).toBe('true');
+
+    act(() => transcriptFollowing.setFollowing(false));
+    expect(pane.dataset['following']).toBe('false');
   });
 
   it('follows the stream again when the user sends a prompt, and not as the agent streams', () => {
     const view = retainedQueueView();
     view.connect();
-    stickToBottom.scrollToBottom.mockClear();
+    transcriptFollowing.follow.mockClear();
 
     view.answer('streaming');
-    expect(stickToBottom.scrollToBottom).not.toHaveBeenCalled();
+    expect(transcriptFollowing.follow).not.toHaveBeenCalled();
 
     view.send({ type: 'promptEdited', text: 'question' }, { type: 'promptSent' });
-    expect(stickToBottom.scrollToBottom).toHaveBeenCalledOnce();
+    expect(transcriptFollowing.follow).toHaveBeenCalledOnce();
   });
 
-  it('covers the view only while a session loads', () => {
+  it('covers only the transcript, not the tabs or the input area, and only while a session loads', () => {
     const view = renderChatView();
     const overlay = view.part('#loadOverlay');
     expect(hookClasses(overlay)).toBe('load-overlay');
+    expect(overlay.parentElement).toBe(view.part('#transcript'));
+    expect(overlay.classList).toContain('absolute');
+    expect(overlay.classList).toContain('inset-0');
+    expect(overlay.classList).not.toContain('fixed');
 
     view.connect();
     view.send({ type: 'loadSessionStart' });
@@ -736,8 +802,7 @@ describe('the queue', () => {
     prompt(view, 'second');
     prompt(view, 'third');
 
-      expect([...view.container.querySelectorAll('#parentChat > *, #loadOverlay')].map((child) => child.id)).toEqual(['sessionTabs', 'sessionTabStatus', 'transcript', 'questionAnchor', 'loadOverlay']);
-    expect([...view.part('#questionAnchor').children].map((child) => child.id)).toEqual(['queuedPrompts', 'inputArea']);
+    expect([...view.container.querySelectorAll('#parentChat > *')].map((child) => child.id)).toEqual(['sessionTabs', 'sessionTabStatus', 'transcript', 'queuedPrompts', 'inputArea']);
     expect(queue(view)?.getAttribute('aria-label')).toBe('Queued prompts');
     expect(queued(view)).toEqual([
       ['Queued', 'second', 'second'],
@@ -909,15 +974,15 @@ describe('the jump to the end', () => {
     view.send({ type: 'promptStart' });
     expect(jumpToEnd(view)).toBeNull();
 
-    act(() => stickToBottom.setAtBottom(false));
+    act(() => transcriptFollowing.setFollowing(false));
     const button = jumpToEnd(view);
     assert.exists(button);
     expect(button.getAttribute('aria-label')).toBe('Jump to the end');
-    stickToBottom.scrollToBottom.mockClear();
+    transcriptFollowing.follow.mockClear();
     fireEvent.click(button);
-    expect(stickToBottom.scrollToBottom).toHaveBeenCalledOnce();
+    expect(transcriptFollowing.follow).toHaveBeenCalledOnce();
 
-    act(() => stickToBottom.setAtBottom(true));
+    act(() => transcriptFollowing.setFollowing(true));
     expect(jumpToEnd(view)).toBeNull();
   });
 
@@ -925,13 +990,13 @@ describe('the jump to the end', () => {
     const view = renderChatView();
     view.connect();
     view.send({ type: 'promptStart' });
-    act(() => stickToBottom.setAtBottom(false));
+    act(() => transcriptFollowing.setFollowing(false));
 
     view.send({ type: 'promptEnd' });
     expect(jumpToEnd(view)).not.toBeNull();
 
-    act(() => stickToBottom.setAtBottom(true));
-    act(() => stickToBottom.setAtBottom(false));
+    act(() => transcriptFollowing.setFollowing(true));
+    act(() => transcriptFollowing.setFollowing(false));
     expect(jumpToEnd(view)).toBeNull();
   });
 
@@ -939,7 +1004,7 @@ describe('the jump to the end', () => {
     const view = renderChatView();
     view.connect();
 
-    act(() => stickToBottom.setAtBottom(false));
+    act(() => transcriptFollowing.setFollowing(false));
 
     expect(jumpToEnd(view)).toBeNull();
   });
@@ -999,6 +1064,53 @@ describe('transcript entries', () => {
     expect(trigger.className).not.toContain('shadow-');
     fireEvent.click(trigger);
     expect(message.querySelector('[role="group"]')?.textContent).toContain('Copy Markdown');
+  });
+
+  it.each([
+    ['succeeds', () => Promise.resolve(), 'Copied link', 'lucide-check'],
+    ['fails', () => Promise.reject(new Error('denied')), 'Could not copy link', 'lucide-copy'],
+  ])('announces whether copying a link %s, as copying a message does', async (_, result, announcement, icon) => {
+    const writeText = vi.fn(result);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const view = renderChatView();
+    view.connect();
+    view.send({ type: 'promptStart' });
+    view.answer('See [the site](https://example.com/).');
+
+    const copy = screen.getByRole('button', { name: 'Copy link' });
+    await act(async () => fireEvent.click(copy));
+
+    expect(writeText).toHaveBeenCalledWith('https://example.com/');
+    const status = screen.getByText(announcement);
+    expect(status.getAttribute('role')).toBe('status');
+    // Copy message reads the message's text, which must not pick up the announcement.
+    expect(view.part('.message.agent').contains(status)).toBe(false);
+    expect(copy.querySelector('svg')?.classList.contains(icon)).toBe(true);
+  });
+
+  it('gives every disclosure row the same pointer feedback', () => {
+    const record = renderChatView();
+    record.connect();
+    record.send({ type: 'contentSnapshot', queue: [], composer: { text: '', revision: 0 },
+      target: { configuredName: 'Fake', sessionId: SESSION_ID, generation: 1, projection: 1 }, revision: 0,
+      currentTurn: null, nextId: 2, usage: null, terminals: [], entries: [{ kind: 'question', id: 1, open: false, record: {
+        interactionId: 'q1', sessionId: SESSION_ID, agentName: 'Agent', title: null, message: 'Proceed?', description: null,
+        fields: [], response: { action: 'cancel' },
+      } }] });
+    const recordRows = record.all('summary');
+    cleanup();
+    const view = renderChatView();
+    view.connect();
+    view.send({ type: 'compactionUpdate', compactionId: 'c1', status: 'failed', summary: { present: true, value: [{ type: 'text', text: 'Summary' }] }, error: { present: true, value: 'boom' } });
+    view.send({ type: 'promptStart' });
+    view.thought('hmm');
+    view.toolCall({ toolCallId: 't1', title: 'Read' });
+
+    const rows = [...recordRows, ...view.all('summary')];
+    expect(rows.map((row) => row.closest('details')?.classList[0])).toEqual(['question-record', 'compaction-block', 'compaction-error', 'thought-block', 'tool-call-inline']);
+    for (const row of rows) {
+      expect([...row.classList]).toEqual(expect.arrayContaining(['cursor-pointer', 'select-none', 'hover:text-foreground']));
+    }
   });
 
   it('draws prompts, turns and errors in order, with their classes, and a plan inside its turn', () => {
@@ -1384,6 +1496,41 @@ describe('a thought', () => {
 });
 
 describe('tool calls', () => {
+  it('gives an open tool output its own controller without the spring, on its scroll pane and content, until it closes', async () => {
+    const view = renderChatView();
+    view.connect();
+    view.toolCall({ toolCallId: 'run', title: 'npm test', status: 'running', content: [{ kind: 'text', text: 'Running' }] });
+    const call = view.part<HTMLDetailsElement>('#tc-run');
+    expect(toolOutputFollowing()).toEqual([]);
+
+    await toggle(call);
+    const [output, ...others] = toolOutputFollowing();
+    assert.exists(output);
+    expect(others).toEqual([]);
+    expect(output.pane).toBe(call.querySelector('.tc-body > .tc-body-content'));
+    expect(output.content).toBe(call.querySelector('.tc-body-content > .tc-body-inner'));
+
+    await toggle(call);
+    expect(toolOutputFollowing()).toEqual([]);
+  });
+
+  it('leaves the transcript Following while the user reads a tool output', async () => {
+    const view = renderChatView();
+    view.connect();
+    view.send({ type: 'promptStart' });
+    view.toolCall({ toolCallId: 'run', title: 'npm test', status: 'running', content: [{ kind: 'text', text: 'Running' }] });
+    await toggle(view.part<HTMLDetailsElement>('#tc-run'));
+    const [output] = toolOutputFollowing();
+    assert.exists(output);
+    followingPanes.follow.mockClear();
+
+    act(() => output.setFollowing(false));
+
+    expect(view.part('#transcriptScroll').dataset['following']).toBe('true');
+    expect(view.container.querySelector('#jumpToEnd')).toBeNull();
+    expect(followingPanes.follow).not.toHaveBeenCalled();
+  });
+
   it('reveals a running command in the header before output arrives and keeps it expanded through completion', async () => {
     const view = renderChatView();
     view.connect();
@@ -1509,8 +1656,8 @@ describe('tool calls', () => {
     assert.exists(projection);
     assert(turn?.kind === 'turn');
     const scroll = view.part('#transcriptScroll');
-    act(() => stickToBottom.setAtBottom(false));
-    stickToBottom.scrollToBottom.mockClear();
+    act(() => transcriptFollowing.setFollowing(false));
+    transcriptFollowing.follow.mockClear();
 
     view.send({ type: 'contentPatch', target: projection.target, base: projection.revision, revision: projection.revision + 10,
       currentTurn: null, nextId, usage: null, running: false, versions: { entries: [[turn.id, projection.revision + 10]], terminals: [] },
@@ -1520,7 +1667,7 @@ describe('tool calls', () => {
     });
 
     expect(view.part('#transcriptScroll')).toBe(scroll);
-    expect(stickToBottom.scrollToBottom).not.toHaveBeenCalled();
+    expect(transcriptFollowing.follow).not.toHaveBeenCalled();
     expect(view.part<HTMLDetailsElement>('.tool-call-inline')).toBe(call);
     expect(call.open).toBe(true);
     expect(call.textContent).toContain('Complete result');
