@@ -321,6 +321,20 @@ describe('question surface', () => {
     expect(screen.queryByRole('link')).toBeNull();
   });
 
+  it('does not check elicitation focus on an unrelated transcript update', () => {
+    const view = setup();
+    view.connect();
+    view.arrive();
+    const field = screen.getByLabelText('Written answer');
+    field.focus();
+    const closest = vi.spyOn(field, 'closest');
+
+    view.send({ type: 'usage', usage: { used: 1, size: 2, cost: null } });
+
+    expect(closest).not.toHaveBeenCalledWith('form');
+    expect(document.activeElement).toBe(field);
+  });
+
   it('moves focus to a remaining request only when the removed request owned focus', () => {
     const view = setup();
     view.arrive([question, { ...question, interactionId: 'q2', title: 'Second request' }]);

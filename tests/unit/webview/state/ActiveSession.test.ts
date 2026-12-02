@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionSnapshot, SlashCommand } from '@/shared/WebviewMessages';
-import { canPrompt, sessionName, type ActiveSession } from '@/webview/state/ActiveSession';
+import { canPrompt, type ActiveSession } from '@/webview/state/ActiveSession';
 import { initialState, update, type Action } from '@/webview/state/RootState';
 import { createStore } from '@/webview/state/Store';
 const SESSION_ID = 'b8513b93-c484-46fc-8eab-b1bb03c9eca5';
@@ -100,22 +100,6 @@ describe('the title', () => {
     view.send({ type: 'sessionInfoUpdate', title: 'New' });
 
     expect(view.session()).toBeNull();
-  });
-
-  it('names the session by its title, else by its agent', () => {
-    const session: ActiveSession = {
-      sessionId: SESSION_ID,
-      agentName: 'OpenCode',
-      title: 'Fix the build',
-      cwd: '/w',
-      commands: [],
-      turnRunning: false,
-      loading: false,
-    };
-
-    expect(sessionName(session)).toBe('Fix the build');
-    expect(sessionName({ ...session, title: null })).toBe('OpenCode');
-    expect(sessionName({ ...session, title: '' })).toBe('OpenCode');
   });
 });
 

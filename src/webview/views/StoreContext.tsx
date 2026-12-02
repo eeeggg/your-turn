@@ -5,7 +5,7 @@ import type { Store } from '@/webview/state/Store';
 export const StoreContext = createContext<Store<RootState, Action> | null>(null);
 export const ChildTranscriptContext = createContext(false);
 
-export function useStore(): Store<RootState, Action> {
+function useStore(): Store<RootState, Action> {
   const store = use(StoreContext);
   if (!store) {
     throw new Error('Chat view components must render inside a StoreContext.');

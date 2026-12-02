@@ -14,11 +14,6 @@ export interface ActiveSession {
   readonly loading: boolean;
 }
 
-/** The title when the session has one, else the agent's name. */
-export function sessionName(session: ActiveSession): string {
-  return session.title || session.agentName;
-}
-
 /** Whether the user can write and send prompts: only in a session that has finished loading. */
 export function canPrompt(session: ActiveSession | null): session is ActiveSession {
   return session !== null && !session.loading;

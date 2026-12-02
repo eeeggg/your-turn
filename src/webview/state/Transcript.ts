@@ -296,7 +296,7 @@ export type ShownBlock =
   };
 
 /** Where a tool call's content is shown: the session's terminals, and whether the session ended. */
-export interface ContentContext {
+interface ContentContext {
   readonly terminals: ReadonlyMap<string, Terminal>;
   readonly sessionEnded: boolean;
 }
@@ -577,23 +577,28 @@ function endedPart(part: TurnPart, now: number): TurnPart {
 function cleared(transcript: TranscriptState, sessionId: string | null): TranscriptState {
   const empty =
     !transcript.markdownContextRequested && transcript.entries.length === 0 && transcript.terminals.size === 0 && transcript.usage === null && transcript.currentTurn === null && transcript.queued.length === 0;
-  return empty && transcript.sessionId === sessionId
-    ? transcript
-    : {
-      ...transcript,
-      sessionId,
-      markdownContext: null,
-      markdownContextRequested: false,
-      markdownOrigin: null,
-      markdownImages: new Map(),
-      sessionEnded: false,
-      entries: [],
-      terminals: new Map(),
-      usage: null,
-      currentTurn: null,
-      queued: [],
-      followRequests: transcript.followRequests + 1,
-    };
+  const { thoughtOverrides, toolGroupOverrides } = initialTranscript;
+  if (empty && transcript.sessionId === sessionId) {
+    return transcript.thoughtOverrides.size === 0 && transcript.toolGroupOverrides.size === 0
+      ? transcript : { ...transcript, thoughtOverrides, toolGroupOverrides };
+  }
+  return {
+    ...transcript,
+    sessionId,
+    markdownContext: null,
+    markdownContextRequested: false,
+    markdownOrigin: null,
+    markdownImages: new Map(),
+    sessionEnded: false,
+    entries: [],
+    terminals: new Map(),
+    usage: null,
+    currentTurn: null,
+    queued: [],
+    thoughtOverrides,
+    toolGroupOverrides,
+    followRequests: transcript.followRequests + 1,
+  };
 }
 
 function withCurrent(transcript: TranscriptState, currentTurn: EntryId | null): TranscriptState {

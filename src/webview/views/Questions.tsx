@@ -1,7 +1,7 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
 import { toWords } from 'to-words/en-US';
 import { questionAnswers, type QuestionsState } from '@/webview/state/Questions';
-import { useDispatch, useSelector, useStore } from '@/webview/views/StoreContext';
+import { useDispatch, useSelector } from '@/webview/views/StoreContext';
 import { Chevron } from '@/webview/views/elements/Chevron';
 
 type Item = QuestionsState['items'][number];
@@ -14,10 +14,13 @@ const buttonStyle = 'cursor-pointer rounded-sm bg-secondary px-2 py-1 text-secon
 export function Questions() {
   const items = useSelector((state) => state.questions.items);
   const openRequest = useSelector((state) => state.questions.requestedOpen);
-  const store = useStore();
   const [open, setOpen] = useState(false);
   const [current, setCurrent] = useState<string | null>(null);
-  const previous = useRef<readonly Item[]>(items);
+  const currentIndex = items.findIndex((item) => item.question.interactionId === current);
+  const hasItems = items.length > 0;
+  if (current !== null && currentIndex < 0) { setCurrent(null); }
+  if (open && !hasItems) { setOpen(false); }
+  const hadItems = useRef(hasItems);
   const returnFocus = useRef<HTMLElement | null>(null);
   const notification = useRef<HTMLButtonElement>(null);
   const dock = useRef<HTMLDivElement>(null);
@@ -25,12 +28,12 @@ export function Questions() {
   const scrolling = useRef<HTMLDivElement>(null);
   const headings = useRef(new Map<string, HTMLHeadingElement>());
   const focusAfterRemoval = useRef(false);
-  const requestedOpen = useRef(store.getSnapshot().questions.requestedOpen);
+  const requestedOpen = useRef(openRequest);
   const explicitTarget = useRef<string | null>(null);
   const detailsId = useId();
 
   const rememberFocus = () => { returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
-  const restoreFocus = () => {
+  const restoreFocus = useCallback(() => {
     const target = returnFocus.current;
     returnFocus.current = null;
     if (target?.isConnected && !target.matches(':disabled') && !dock.current?.contains(target)) {
@@ -38,34 +41,32 @@ export function Questions() {
       if (document.activeElement === target) { return; }
     }
     notification.current?.focus({ preventScroll: true });
-  };
+  }, []);
   const close = () => { restoreFocus(); setOpen(false); };
-  useLayoutEffect(() => store.subscribe(() => {
-    const items = store.getSnapshot().questions.items;
-    const request = store.getSnapshot().questions.requestedOpen;
-    if (request && request !== requestedOpen.current) {
-      requestedOpen.current = request;
+  const beforeFormRemoval = useCallback(() => { focusAfterRemoval.current = true; }, []);
+  useLayoutEffect(() => {
+    const firstArrival = hasItems && !hadItems.current;
+    hadItems.current = hasItems;
+    const request = openRequest !== requestedOpen.current ? openRequest : null;
+    requestedOpen.current = openRequest;
+    const removedFocus = focusAfterRemoval.current;
+    focusAfterRemoval.current = false;
+    if (!hasItems) {
+      if (removedFocus) { restoreFocus(); }
+      return;
+    }
+    if (request) {
       if (!open) { rememberFocus(); }
       explicitTarget.current = request.interactionId;
       setCurrent(request.interactionId);
       setOpen(true);
-    }
-    const focused = document.activeElement;
-    const focusedForm = focused instanceof HTMLElement ? focused.closest('form') : null;
-    const removedFocus = focusedForm?.dataset['questionId'];
-    focusAfterRemoval.current = removedFocus !== undefined && !items.some((item) => item.question.interactionId === removedFocus);
-    if (!items.some((item) => item.question.interactionId === current)) { setCurrent(items[0]?.question.interactionId ?? null); }
-    const wasEmpty = previous.current.length === 0;
-    previous.current = items;
-    if (items.length === 0) {
-      if (focusAfterRemoval.current) { restoreFocus(); }
-      if (open) { setOpen(false); }
-    } else if (wasEmpty && !open && !document.hidden && document.activeElement?.id !== 'promptInput') {
+    } else if (firstArrival && !open && !document.hidden && document.activeElement?.id !== 'promptInput') {
       rememberFocus();
-      setCurrent(items[0]?.question.interactionId ?? null);
       setOpen(true);
+    } else if (open && removedFocus) {
+      headings.current.get(items[0]?.question.interactionId ?? '')?.focus({ preventScroll: true });
     }
-  }), [store, open, current]);
+  }, [hasItems, items, open, openRequest, restoreFocus]);
 
   useLayoutEffect(() => {
     const target = explicitTarget.current;
@@ -77,14 +78,7 @@ export function Questions() {
         heading.focus({ preventScroll: true });
       }
     }
-  }, [items, open, openRequest]);
-
-  useLayoutEffect(() => {
-    if (open && focusAfterRemoval.current) {
-      focusAfterRemoval.current = false;
-      headings.current.values().next().value?.focus({ preventScroll: true });
-    }
-  }, [items, open]);
+  }, [open, openRequest]);
 
   useLayoutEffect(() => {
     if (open) {
@@ -126,12 +120,12 @@ export function Questions() {
         ><span className="min-w-0 flex-1">{items.length === 1 ? 'An elicitation is' : `${toWords(items.length, { casing: 'sentence', hyphenate: true })} elicitations are`} awaiting your response</span><Chevron direction={open ? 'down' : 'up'} /></button>
         {open && items.length > 1 && <nav aria-label="Elicitation navigation" className="flex flex-none items-center gap-1">
           <button type="button" className={iconButtonStyle} aria-label="Previous elicitation" title="Previous elicitation" onClick={() => {
-            const index = Math.max(0, items.findIndex((item) => item.question.interactionId === current));
+            const index = Math.max(0, currentIndex);
             const target = items[(index - 1 + items.length) % items.length];
             if (target) { navigate(target.question.interactionId); }
           }}><Chevron direction="left" /></button>
           <button type="button" className={iconButtonStyle} aria-label="Next elicitation" title="Next elicitation" onClick={() => {
-            const index = Math.max(0, items.findIndex((item) => item.question.interactionId === current));
+            const index = Math.max(0, currentIndex);
             const target = items[(index + 1) % items.length];
             if (target) { navigate(target.question.interactionId); }
           }}><Chevron direction="right" /></button>
@@ -148,7 +142,7 @@ export function Questions() {
           const visible = [...headings.current].find(([, heading]) => heading.getBoundingClientRect().bottom > top);
           if (visible) { setCurrent(visible[0]); }
         }}>
-          {items.map((item) => <QuestionForm key={item.question.interactionId} item={item} viewport={scrolling} headingRef={(heading) => {
+          {items.map((item) => <QuestionForm key={item.question.interactionId} item={item} viewport={scrolling} beforeFocusedRemoval={beforeFormRemoval} headingRef={(heading) => {
             if (heading) { headings.current.set(item.question.interactionId, heading); }
             else { headings.current.delete(item.question.interactionId); }
           }} />)}
@@ -158,8 +152,9 @@ export function Questions() {
   );
 }
 
-function QuestionForm({ item, headingRef, viewport }: {
+function QuestionForm({ item, headingRef, viewport, beforeFocusedRemoval }: {
   item: Item; headingRef: (heading: HTMLHeadingElement | null) => void; viewport: React.RefObject<HTMLDivElement | null>;
+  beforeFocusedRemoval: () => void;
 }) {
   const { question, submitting, errors } = item;
   const dispatch = useDispatch();
@@ -180,7 +175,11 @@ function QuestionForm({ item, headingRef, viewport }: {
     else if (wasConfirming.current && !submitting) { submit.current?.focus(); }
     wasConfirming.current = item.confirmingEmpty;
   }, [item.confirmingEmpty, submitting, viewport]);
-  return <form data-question-id={question.interactionId} aria-labelledby={id} noValidate className="mb-4 space-y-3 border-b border-border pb-4 last:mb-0 last:border-0" onSubmit={(event) => {
+  const formRef = useCallback((form: HTMLFormElement | null) => {
+    if (!form) { return; }
+    return () => { if (form.contains(form.ownerDocument.activeElement)) { beforeFocusedRemoval(); } };
+  }, [beforeFocusedRemoval]);
+  return <form ref={formRef} aria-labelledby={id} noValidate className="mb-4 space-y-3 border-b border-border pb-4 last:mb-0 last:border-0" onSubmit={(event) => {
     event.preventDefault();
     dispatch({ type: 'questionSubmitted', interactionId: question.interactionId });
   }}>

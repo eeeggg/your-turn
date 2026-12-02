@@ -59,10 +59,12 @@ export const CompactionBlock = memo(function CompactionBlock({ compaction }: { c
     {progressing && <span aria-hidden="true" className="compaction-indicator inline-block size-1.5 flex-none animate-pulse motion-reduce:animate-none rounded-full bg-progress forced-colors:border forced-colors:border-current" />}
     {compactionSummary(compaction)}
   </>;
-      const error = compaction.error !== null && compaction.error !== '' ? <CompactionError error={compaction.error} /> : null;
+  const error = compaction.error !== null && compaction.error !== '' ? <CompactionError error={compaction.error} /> : null;
+
   if (blocks.length === 0) {
     return <div className="compaction-block mb-1 w-full max-w-full"><div className="compaction-header flex items-center gap-1.5 rounded-sm px-2 py-1 text-sm text-muted-foreground">{header}</div>{error}</div>;
   }
+
   return <><details
     className="compaction-block group mb-1 w-full max-w-full"
     open={compaction.open}
