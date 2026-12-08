@@ -2,6 +2,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { connect } from '@/webview/Messaging';
 import { ChatView } from '@/webview/views/ChatView';
+import { MermaidAppearance } from '@/webview/views/Markdown';
 import { StoreContext } from '@/webview/views/StoreContext';
 
 const { store, start } = connect((action, apply) => {
@@ -21,7 +22,7 @@ const root = createRoot(container);
 flushSync(() =>
   root.render(
     <StoreContext value={store}>
-      <ChatView />
+      <MermaidAppearance><ChatView /></MermaidAppearance>
     </StoreContext>,
   ),
 );

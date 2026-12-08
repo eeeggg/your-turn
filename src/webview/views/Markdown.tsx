@@ -1,20 +1,38 @@
-import { use, useEffect, useState, type ComponentProps } from 'react';
+import { cjk } from '@streamdown/cjk';
+import { math } from '@streamdown/math';
+import { mermaid } from '@streamdown/mermaid';
+import {
+  createContext,
+  use,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+  type ReactNode
+} from 'react';
 import { createPortal } from 'react-dom';
 import {
   defaultComponents,
   defaultRemarkPlugins,
   Streamdown,
   type Components,
-  type ExtraProps
+  type ExtraProps,
+  type MermaidOptions
 } from 'streamdown';
 import { ChildTranscriptContext, useDispatch, useSelector } from '@/webview/views/StoreContext';
 import { CopiedIcon, useCopy } from '@/webview/views/elements/Copy';
+import '@/webview/views/katex.scss';
 
 const DefaultLink = defaultComponents.a;
 
 // Its modal opens links with `window.open`, which a webview ignores; a plain link's click goes to VS Code, which opens it.
 const linkSafety = { enabled: false };
 const components: Components = { a: Link, img: MarkdownImage };
+// Its type allows an explicit `undefined`, which Streamdown's type rejects; KaTeX's stylesheet is imported above instead.
+const { getStyles: _, ...mathPlugin } = math;
+const plugins = { cjk, math: mathPlugin, mermaid };
+const defaultAppearance = { plugins, options: {} as MermaidOptions };
+const MermaidAppearanceContext = createContext(defaultAppearance);
 const remarkPlugins = [...Object.values(defaultRemarkPlugins), transcriptResources];
 // A transport through Markdown's URL sanitization, never a browser image source.
 const imageSourcePrefix = 'https://markdown-image.invalid/';
@@ -69,10 +87,39 @@ function transcriptResources() {
   };
 }
 
+let mermaidAppearance = defaultAppearance;
+
+function readMermaidAppearance() {
+  const { classList } = document.body;
+  const theme = classList.contains('vscode-dark') || (classList.contains('vscode-high-contrast')
+    && !classList.contains('vscode-high-contrast-light')) ? 'dark' : 'default';
+  const { fontFamily, fontSize } = getComputedStyle(document.body);
+  const previous = mermaidAppearance.options.config;
+  if (previous?.theme !== theme || previous.fontFamily !== fontFamily || previous.themeVariables?.['fontSize'] !== fontSize) {
+    // Streamdown compares plugin identity, but not the Mermaid options, when memoizing Markdown.
+    mermaidAppearance = { plugins: { ...plugins }, options: { config: { theme, fontFamily, themeVariables: { fontSize } } } };
+  }
+  return mermaidAppearance;
+}
+
+function observeMermaidAppearance(changed: () => void): () => void {
+  const observer = new MutationObserver(changed);
+  observer.observe(document.body, { attributeFilter: ['class'] });
+  observer.observe(document.documentElement, { attributeFilter: ['style'] });
+  return () => observer.disconnect();
+}
+
+export function MermaidAppearance({ children }: { children: ReactNode }) {
+  const appearance = useSyncExternalStore(observeMermaidAppearance, readMermaidAppearance);
+  return <MermaidAppearanceContext value={appearance}>{children}</MermaidAppearanceContext>;
+}
+
 /** An agent message's markdown, rendered again as it streams. */
 export function Markdown({ text, streaming }: { text: string; streaming: boolean }) {
+  const { plugins, options } = use(MermaidAppearanceContext);
   return (
-    <Streamdown isAnimating={streaming} linkSafety={linkSafety} components={components} remarkPlugins={remarkPlugins}>
+    <Streamdown isAnimating={streaming} linkSafety={linkSafety} components={components} remarkPlugins={remarkPlugins}
+      plugins={plugins} mermaid={options}>
       {text}
     </Streamdown>
   );
@@ -104,10 +151,12 @@ function ValidatedImage({ source, alt }: { source: string; alt: string }) {
   const { occurrence, failed } = image;
   const presentation = useSelector((state) => state.transcript.markdownImages.get(occurrence)?.presentation);
   const origin = useSelector((state) => state.transcript.markdownOrigin);
+
   useEffect(() => {
     dispatch({ type: 'markdownImageMounted', occurrence, source });
     return () => dispatch({ type: 'markdownImageUnmounted', occurrence });
   }, [dispatch, occurrence, source]);
+
   return presentation?.src && !failed
     ? <img src={presentation.src} alt={alt} className="h-auto w-auto max-h-96 max-w-full object-contain" onError={() => setImage({ ...image, failed: true })} />
     : <span>

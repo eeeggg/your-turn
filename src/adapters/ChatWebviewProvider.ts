@@ -97,8 +97,9 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider, ChatView
     return renderChatHtml({
       cspSource: webview.cspSource,
       nonce: randomUUID(),
-      styleUri: webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', 'chat.css')).toString(),
-      scriptUri: webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', 'chat.js')).toString(),
+      // esbuild emits the stylesheets that bundled packages import; Tailwind builds the extension's own.
+      styleUris: ['bundle.css', 'chat.css'].map((file) => webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', file)).toString()),
+      scriptUri: webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', 'bundle.js')).toString(),
     });
   }
 }

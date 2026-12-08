@@ -48,7 +48,7 @@ it('prepares a self-contained desktop artifact without replacing ordinary develo
   expect(await readFile(join(artifact, 'dist/extension.js'), 'utf8')).toContain('desktop');
   const desktop = JSON.parse(await readFile(join(artifact, 'package.json'), 'utf8')) as Record<string, unknown>;
   expect(desktop).toEqual({ ...manifest, main: './dist/extension.js', yourTurnDesktopTest: true });
-  for (const path of ['dist/webview/chat.js', 'dist/webview/chat.css', 'resources/icon.svg', 'resources/icon.png', 'dist/test/fixtures/fakeAgent-v1.js', 'dist/test/fixtures/fakeAgent-v2.js']) {
+  for (const path of ['dist/webview/bundle.js', 'dist/webview/chat.css', 'resources/icon.svg', 'resources/icon.png', 'dist/test/fixtures/fakeAgent-v1.js', 'dist/test/fixtures/fakeAgent-v2.js']) {
     expect((await readFile(join(artifact, path))).byteLength, path).toBeGreaterThan(0);
   }
   await bundle([]);

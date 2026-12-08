@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as esbuild from 'esbuild';
+import { sassPlugin } from 'esbuild-sass-plugin';
 import { execa } from 'execa';
 import { generateIcons } from './tools/icons.mjs';
 
@@ -35,8 +36,12 @@ const webview = {
 	entryPoints: ['src/webview/Main.tsx'],
 	format: 'iife',
 	platform: 'browser',
-	outfile: join(root, 'dist/webview/chat.js'),
+	outfile: join(root, 'dist/webview/bundle.js'),
 	jsx: 'automatic',
+	// Stylesheets that packages expect their importer to bundle, such as KaTeX's, land in `bundle.css` with their fonts.
+	loader: { '.woff2': 'file' },
+	assetNames: 'fonts/[name]-[hash]',
+	plugins: [sassPlugin({ filter: /\.scss$/ })],
 	// React picks its development or production build from this.
 	define: { 'process.env.NODE_ENV': JSON.stringify(production ? 'production' : 'development') },
 };

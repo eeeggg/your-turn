@@ -12,6 +12,6 @@
       "@tools/*": ["../tools/*"]
     }
   },
-  "include": ["./**/*.ts", "./**/*.tsx", "../src/core/diff/*.d.ts"],
+  "include": ["./**/*.ts", "./**/*.tsx", "../src/core/diff/*.d.ts", "../src/webview/*.d.ts"],
   "exclude": ["integration", "ui"]
 }

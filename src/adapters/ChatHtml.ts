@@ -1,7 +1,7 @@
 export interface ChatHtmlParams {
   cspSource: string;
   nonce: string;
-  styleUri: string;
+  styleUris: string[];
   scriptUri: string;
 }
 
@@ -9,15 +9,15 @@ export interface ChatHtmlParams {
  * The chat webview's HTML document. Kept free of `vscode` imports so it can be
  * rendered outside the extension host.
  */
-export function renderChatHtml({ cspSource, nonce, styleUri, scriptUri }: ChatHtmlParams): string {
+export function renderChatHtml({ cspSource, nonce, styleUris, scriptUri }: ChatHtmlParams): string {
   return /*html*/ `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src ${cspSource}; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
   <title>Chat</title>
-  <link href="${styleUri}" rel="stylesheet">
+  ${styleUris.map((uri) => `<link href="${uri}" rel="stylesheet">`).join('\n  ')}
 </head>
 <body>
   <div class="chat-view" id="chatView"></div>

@@ -1,5 +1,6 @@
 import { memo, useMemo } from 'react';
 import { Diff, Hunk, type ChangeData, type DiffType, type HunkData } from 'react-diff-view';
+import 'react-diff-view/style/index.css';
 import type { DiffFile, DiffHunk, DiffNote } from '@/shared/WebviewMessages';
 import { useDispatch, useSelector } from '@/webview/views/StoreContext';
 

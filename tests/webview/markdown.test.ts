@@ -457,6 +457,24 @@ describe('markdown while it streams', () => {
     expect(bold()).toEqual(['bold']);
   });
 
+  it('renders double-dollar math without treating prices as equations', () => {
+    answer('Half is $$\\frac{1}{2}$$. Prices range from $10 to $20.');
+    page.send({ type: 'promptEnd' });
+
+    expect(message().querySelectorAll('math')).toHaveLength(1);
+    expect(message().querySelector('math mfrac')?.textContent).toBe('12');
+    expect(message().textContent).toContain('Prices range from $10 to $20.');
+  });
+
+  it('closes emphasis that ends at ideographic punctuation', () => {
+    answer('**日本語の文章（括弧付き）。**この文が後に続いても大丈夫です。~~削除（括弧）。~~正しい。');
+    page.send({ type: 'promptEnd' });
+
+    expect(bold()).toEqual(['日本語の文章（括弧付き）。']);
+    expect([...message().querySelectorAll('del')].map((node) => node.textContent)).toEqual(['削除（括弧）。']);
+    expect(message().textContent).not.toContain('*');
+  });
+
   it("keeps a code block's controls disabled until its turn ends", () => {
     answer('```ts\nconst a = 1;\n```\n');
     const copy = () => message().querySelector<HTMLButtonElement>('[data-streamdown="code-block-copy-button"]');
@@ -480,10 +498,10 @@ describe('what the agent cannot put on the page', () => {
   });
 
   it('drops scripts, styles and frames', () => {
-    answer('<script>window.injected = true</script>\n\n<style>body { display: none }</style>\n\n<iframe src="https://example.com"></iframe>\n\nafter');
+    answer('<script>window.yourTurnTestScriptExecuted = true</script>\n\n<style>body { display: none }</style>\n\n<iframe src="https://example.com"></iframe>\n\nafter');
 
     expect(message().querySelectorAll('script, style, iframe')).toHaveLength(0);
-    expect((page.window as unknown as { injected?: boolean }).injected).toBeUndefined();
+    expect((page.window as unknown as { yourTurnTestScriptExecuted?: boolean }).yourTurnTestScriptExecuted).toBeUndefined();
     expect(message().textContent).toContain('after');
   });
 
