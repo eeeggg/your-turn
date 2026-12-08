@@ -151,6 +151,13 @@ export function childBranchTotals(children: SessionStateView['children']) {
   return totals;
 }
 
+/** Reported work that can outlive the root's foreground: its background list, or any working descendant. */
+export function hasBackgroundWork(state: SessionStateView | undefined): boolean {
+  if (!state) { return false; }
+  if ((state.background?.length ?? 0) > 0) { return true; }
+  return [...state.children?.values() ?? []].some((child) => working(child.activity));
+}
+
 function canCancelChild(child: ChildContent): boolean {
   return child.cancellable && working(child.activity);
 }

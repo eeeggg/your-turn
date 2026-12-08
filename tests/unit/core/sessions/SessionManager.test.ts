@@ -286,7 +286,7 @@ describe('SessionManager', () => {
     const root = address(FIRST_SESSION);
     await manager.sendPrompt(root, 'Delegate');
     expect(manager.hasForegroundWork(root)).toBe(false);
-    expect(manager.sessionStatus(root)).not.toBe('working');
+    expect(manager.sessionStatus(root)).toBe('working');
     await manager.cancelChildBranch(root, FIRST_SESSION, FIRST_SESSION);
     await manager.cancelChildBranch(root, FIRST_SESSION, 'worker');
     await manager.cancelChildBranch(root, FIRST_SESSION, 'coordinator');
@@ -300,6 +300,118 @@ describe('SessionManager', () => {
     expect(children?.get('deep')?.activity).toBe('idle');
     expect(children?.get('coordinator')?.content.entries).toContainEqual(expect.objectContaining({ kind: 'childCompletion', childId: 'worker', stopReason: 'cancelled' }));
     expect(children?.get('sibling')?.activity).toBe('running');
+  });
+
+  describe('Actively working includes background work and descendants', () => {
+    async function background(unselected = true) {
+      let client!: V2.AgentContext;
+      const { manager, chatView, posted } = setup({ fake: () => fakeV2Agent()
+        .onRequest(V2.methods.agent.session.list, () => ({ sessions: [] }))
+        .onRequest(V2.methods.agent.session.new, ({ client: connected }) => { client = connected; return { sessionId: FIRST_SESSION }; }) });
+      const session = await manager.newSession('fake');
+      if (unselected) {
+        chatView.sessionTabs.open({ ...session, sessionId: SECOND_SESSION });
+        chatView.notifyTabsChanged();
+      }
+      const root = address(FIRST_SESSION);
+      return {
+        manager, chatView, root,
+        async notify(sessionId: string, update: V2.SessionUpdate) {
+          await client.notify(V2.methods.client.session.update, { sessionId, update });
+          // The list response is a barrier for preceding notifications on this connection.
+          await manager.listSessions('fake');
+        },
+        openSecondTab() {
+          chatView.sessionTabs.open({ ...session, sessionId: SECOND_SESSION });
+          chatView.notifyTabsChanged();
+        },
+        tabStatus: () => (posted.filter((message) => message.type === 'sessionTabs').at(-1) as { tabs: { status: string }[] } | undefined)?.tabs[0]?.status,
+      };
+    }
+    const terminal = [{ type: 'terminal', terminalId: 'tests' }] as const;
+
+    it('reports working while the root background list is not empty, then the check when it empties', async () => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', background: [...terminal] });
+      expect(manager.hasForegroundWork(root)).toBe(false);
+      expect(manager.sessionStatus(root)).toBe('working');
+      expect(tabStatus()).toBe('working');
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('completed');
+      expect(tabStatus()).toBe('completed');
+    });
+
+    it.each(['running', 'requires_action'] as const)('reports working while a grandchild reports %s under an idle child', async (state) => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'coordinator' });
+      await notify('coordinator', { sessionUpdate: 'state_update', state: 'running' });
+      await notify('coordinator', { sessionUpdate: 'subagent_update', sessionId: 'worker' });
+      await notify('worker', state === 'running' ? { sessionUpdate: 'state_update', state } : { sessionUpdate: 'state_update', state });
+      await notify('coordinator', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+      expect(manager.hasForegroundWork(root)).toBe(false);
+      expect(manager.sessionStatus(root)).toBe('working');
+      expect(tabStatus()).toBe('working');
+      await notify('worker', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+      expect(manager.sessionStatus(root)).toBe('completed');
+      expect(tabStatus()).toBe('completed');
+    });
+
+    it('shows the check after a cancelled root turn once its remaining background work stops', async () => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled', background: [...terminal] });
+      expect(manager.sessionStatus(root)).toBe('working');
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('completed');
+      expect(tabStatus()).toBe('completed');
+    });
+
+    it('keeps a cancelled root turn quiet when nothing remains running', async () => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled', background: [] });
+      expect(manager.sessionStatus(root)).toBe('quiet');
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('quiet');
+      expect(tabStatus()).toBe('quiet');
+    });
+
+    it('reports a failed root turn only after its background work stops', async () => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'error',
+        error: { code: -32603, message: 'The model crashed' }, background: [...terminal] });
+      expect(manager.sessionStatus(root)).toBe('working');
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('failed');
+      expect(tabStatus()).toBe('failed');
+    });
+
+    it('keeps the check for a tab that was selected during background work and left before it stopped', async () => {
+      const { manager, root, notify, openSecondTab, tabStatus } = await background(false);
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', background: [...terminal] });
+      expect(tabStatus()).toBe('working');
+      openSecondTab();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('completed');
+      expect(tabStatus()).toBe('completed');
+    });
+
+    it('shows no check when background work stops while the tab is selected', async () => {
+      const { manager, root, notify, openSecondTab, tabStatus } = await background(false);
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', background: [...terminal] });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(tabStatus()).toBe('quiet');
+      openSecondTab();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('quiet');
+      expect(tabStatus()).toBe('quiet');
+    });
   });
 
   it.each([true, false])('publishes staged v2 child history only if Load succeeds (%s)', async (succeeds) => {

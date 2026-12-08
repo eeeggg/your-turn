@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { canCancelBackgroundWork, cancellableChildBranch, SessionStates, type SessionStateView, type QueueChange } from '@/core/sessions/States';
+import { canCancelBackgroundWork, cancellableChildBranch, hasBackgroundWork, SessionStates, type SessionStateView, type QueueChange } from '@/core/sessions/States';
 import { SessionInteractions } from '@/core/sessions/Interactions';
 import type { ShownDiffs } from '@/core/ToolCallDiffs';
 import type { TerminalDisplays, CommandSource } from '@/core/AgentTerminals';
@@ -223,9 +223,23 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
       const foreground = this.activity.get(JSON.stringify([registration.agentId, identity.sessionId]))?.foreground;
       if (foreground === 'requiresAction' || pending.permissions.length > 0
         || pending.elicitations.some(({ status }) => status === 'pending')) { return 'needsInput'; }
-      if (this.hasForegroundWork(identity)) { return 'working'; }
+      if (this.hasForegroundWork(identity) || hasBackgroundWork(this.retained.view(identity))) { return 'working'; }
     }
     return this.retained.view(identity)?.turnOutcome ?? 'quiet';
+  }
+
+  /** Background work outlasting the root's turn ends the session's work, even after a cancelled turn. */
+  private settleBackgroundOutcomes(): void {
+    const live = new Set<string>();
+    for (const session of this.sessions.values()) {
+      const key = JSON.stringify([session.agentId, session.sessionId]);
+      live.add(key);
+      const identity = { configuredName: session.agentName, sessionId: session.sessionId };
+      if (hasBackgroundWork(this.retained.view(identity))) { this.backgroundActive.add(key); continue; }
+      if (!this.backgroundActive.delete(key) || this.hasForegroundWork(identity)) { continue; }
+      if (this.retained.view(identity)?.turnOutcome !== 'failed') { this.retained.setTurnOutcome(identity, 'completed'); }
+    }
+    for (const key of this.backgroundActive) { if (!live.has(key)) { this.backgroundActive.delete(key); } }
   }
 
   acknowledgeCompletion(identity: SessionIdentity): void {
@@ -348,6 +362,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
   private readonly sessionRoots = new WeakMap<SessionInfo, SessionRoots>();
   private selectionRevision = 0;
   private readonly closing = new Map<SessionInfo, Promise<CloseOutcome>>();
+  /** Sessions whose last observed state reported background work, keyed by source and session ID. */
+  private readonly backgroundActive = new Set<string>();
 
   /**
    * Cache of each agent's capabilities, so the tree can render
@@ -370,7 +386,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
     terminalDisplays?: TerminalDisplays,
   ) {
     super();
-    this.retained = new SessionStates(() => this.emit('activity-changed'), terminalDisplays);
+    this.retained = new SessionStates(() => {
+      this.settleBackgroundOutcomes();
+      this.emit('activity-changed');
+    }, terminalDisplays);
   }
 
   /**
