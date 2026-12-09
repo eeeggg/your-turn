@@ -117,7 +117,7 @@ describe('V1Driver', () => {
   });
 
   it('advertises support for ID-addressed session compaction', () => {
-    expect(v1InitializeRequest('1.2.3').clientCapabilities).toEqual({ elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } } });
+    expect(v1InitializeRequest('1.2.3').clientCapabilities).toEqual({ elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } }, subagents: {} });
   });
 
   describe('the agent', () => {
@@ -445,6 +445,46 @@ describe('V1Driver', () => {
         { kind: 'usage', used: 16000, size: 100000, cost: null },
       ]);
     });
+
+    it('announces children with their title, cancellability and state, without a description', async () => {
+      expect(await translated(
+        { sessionUpdate: 'subagent_update', sessionId: 'a17a6174ca801df56', title: 'Sleep then count ACP files', description: 'general-purpose',
+          capabilities: { cancel: {} }, state: { state: 'running' } },
+        { sessionUpdate: 'subagent_update', sessionId: 'a17a6174ca801df56', state: { state: 'idle', stopReason: 'end_turn' } },
+        { sessionUpdate: 'subagent_update', sessionId: 'a17a6174ca801df56', state: { state: 'idle' } },
+        { sessionUpdate: 'subagent_update', sessionId: 'a17a6174ca801df56', state: { state: 'requires_action' } },
+        { sessionUpdate: 'subagent_update', sessionId: 'a17a6174ca801df56', state: { state: 'unknown' } },
+        { sessionUpdate: 'subagent_update', sessionId: 'a17a6174ca801df56', title: null, capabilities: null, state: null },
+        { sessionUpdate: 'subagent_update', sessionId: 'a17a6174ca801df56', capabilities: {} },
+      )).toEqual([
+        { kind: 'childSession', childId: 'a17a6174ca801df56', title: 'Sleep then count ACP files', cancellable: true, activity: { state: 'running' } },
+        { kind: 'childSession', childId: 'a17a6174ca801df56', activity: { state: 'idle', stopReason: 'end_turn' } },
+        { kind: 'childSession', childId: 'a17a6174ca801df56', activity: { state: 'idle', stopReason: null } },
+        { kind: 'childSession', childId: 'a17a6174ca801df56', activity: { state: 'requiresAction' } },
+        { kind: 'childSession', childId: 'a17a6174ca801df56', activity: { state: 'unknown' } },
+        { kind: 'childSession', childId: 'a17a6174ca801df56', title: null, cancellable: false, activity: null },
+        { kind: 'childSession', childId: 'a17a6174ca801df56', cancellable: false },
+      ]);
+    });
+
+    it('passes on messages between sessions with their participants and user-visible text', async () => {
+      expect(await translated(
+        { sessionUpdate: 'session_message', messageId: 'toolu_1', senderSessionId: SESSION_ID, recipientSessionId: 'a6cc4ddede6bf9666',
+          content: [{ type: 'text', text: 'Read the file Traffic.ts.' }], recipientMessageId: 'toolu_1' },
+        { sessionUpdate: 'session_message', messageId: 'toolu_1:reply', senderSessionId: 'a6cc4ddede6bf9666', recipientSessionId: SESSION_ID,
+          content: [{ type: 'text', text: 'Hidden. ', annotations: { audience: ['assistant'] } }, { type: 'text', text: 'Summary.' }] },
+        { sessionUpdate: 'session_message', messageId: 'toolu_1', senderSessionId: null, recipientSessionId: null, content: null },
+        { sessionUpdate: 'session_message', messageId: 'toolu_1' },
+        { sessionUpdate: 'session_message_chunk', messageId: 'toolu_2', content: { type: 'text', text: 'Check' } },
+        { sessionUpdate: 'session_message_chunk', messageId: 'toolu_2', content: { type: 'text', text: 'Private.', annotations: { audience: ['assistant'] } } },
+      )).toEqual([
+        { kind: 'sessionMessage', messageId: 'toolu_1', senderId: SESSION_ID, recipientId: 'a6cc4ddede6bf9666', text: 'Read the file Traffic.ts.' },
+        { kind: 'sessionMessage', messageId: 'toolu_1:reply', senderId: 'a6cc4ddede6bf9666', recipientId: SESSION_ID, text: 'Summary.' },
+        { kind: 'sessionMessage', messageId: 'toolu_1', senderId: null, recipientId: null, text: '' },
+        { kind: 'sessionMessage', messageId: 'toolu_1' },
+        { kind: 'sessionMessageChunk', messageId: 'toolu_2', text: 'Check' },
+      ]);
+    });
   });
 
   describe('config options', () => {
@@ -648,6 +688,20 @@ describe('V1Driver', () => {
       await expect(turn).resolves.toEqual({ stopReason: 'cancelled' });
 
       expect(events).toEqual(['session-cancel', 'permission:cancelled']);
+    });
+
+    it("keeps a child's pending permission requests when Stop cancels only the child's work", async () => {
+      const cancelSession = vi.fn();
+      let notified!: (sessionId: string) => void;
+      const cancelled = new Promise<string>((resolve) => { notified = resolve; });
+      const { driver } = await connectedDriver(() => fakeAgent()
+        .onNotification(methods.agent.session.cancel, ({ params }) => notified(params.sessionId)),
+      { permissions: { requestPermission: vi.fn(), cancelSession } });
+
+      await driver.cancel('child', 'child');
+
+      expect(await cancelled).toBe('child');
+      expect(cancelSession).not.toHaveBeenCalled();
     });
 
     it('passes request withdrawal to the permission handler and returns its cancelled-request error', async () => {

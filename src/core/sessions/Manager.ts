@@ -725,7 +725,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
     const identity: SessionIdentity = { configuredName: lifetime.name, sessionId };
     const origin: SessionOrigin = { identity, sourceId: process.id };
     const now = Date.now();
-    const child = !registration && schema === 'v2' && this.retained.acceptChild(origin, update, now,
+    const child = !registration && this.retained.acceptChild(origin, update, now,
       (rootId) => this.getSession({ configuredName: lifetime.name, sessionId: rootId })?.agentId === process.id);
     if (child) {
       if (!child.historical) {
@@ -1047,7 +1047,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
     if (session?.sessionId !== root.sessionId || session.agentName !== root.configuredName
       || this.loading.has(session) || this.reloading.has(session) || this.closing.has(session)) { return; }
     const driver = this.driverFor(session);
-    if (driver?.schema !== 'v2' || driver.closed) { return; }
+    if (!driver || driver.closed) { return; }
     const targets = cancellableChildBranch(this.retained.view(root)?.children, parentId, childId);
     await Promise.all(targets.map((id) => driver.cancel(id, 'child')));
   }
@@ -1057,7 +1057,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
     if (session?.sessionId !== root.sessionId || session.agentName !== root.configuredName
       || this.loading.has(session) || this.reloading.has(session) || this.closing.has(session)) { return; }
     const driver = this.driverFor(session);
-    if (driver?.schema !== 'v2' || driver.closed) { return; }
+    if (!driver || driver.closed) { return; }
     const state = this.retained.view(root);
     const owner = sessionId === root.sessionId ? state : state?.children?.get(sessionId);
     if (owner && canCancelBackgroundWork(owner, target)) { await driver.cancelBackgroundWork?.(sessionId, target); }

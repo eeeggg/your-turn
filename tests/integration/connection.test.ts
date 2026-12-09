@@ -137,7 +137,7 @@ for (const version of [1, 2]) {
         ...(version === 1 ? [{
           protocolVersion: 1,
           clientInfo: { name: 'vscode-your-turn', version: CLIENT_VERSION },
-          clientCapabilities: { elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } } },
+          clientCapabilities: { elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } }, subagents: {} },
         }] : []),
       ]);
     });

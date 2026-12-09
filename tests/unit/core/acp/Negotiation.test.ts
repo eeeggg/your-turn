@@ -23,7 +23,7 @@ const OTHER_SESSION_ID = 'db7fc281-5112-45ee-8a84-dde39f60ca3a';
 const v1Request = {
   protocolVersion: 1,
   clientInfo: { name: 'vscode-your-turn', version: '0.0.0-test' },
-  clientCapabilities: { elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } } },
+  clientCapabilities: { elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } }, subagents: {} },
 };
 
 /** An ACP v1 agent that refuses any `initialize` but one asking for 1, with `refusal`. */
@@ -201,6 +201,6 @@ describe('negotiation', () => {
 
     expect([v1.protocolVersion, v2.protocolVersion]).toEqual([1, 2]);
     expect(v1.clientInfo).toEqual(v2.info);
-    expect([v1.clientCapabilities, v2.capabilities]).toEqual([{ elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } } }, { elicitation: { form: {}, url: {} } }]);
+    expect([v1.clientCapabilities, v2.capabilities]).toEqual([{ elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } }, subagents: {} }, { elicitation: { form: {}, url: {} } }]);
   });
 });

@@ -4,6 +4,7 @@ import { agent, methods, RequestError } from '@agentclientprotocol/sdk';
 import type {
   AgentApp,
   AuthMethod as AcpAuthMethod,
+  SessionUpdate as AcpSessionUpdate,
 } from '@agentclientprotocol/sdk';
 import * as V2 from '@agentclientprotocol/sdk/experimental/v2';
 import {
@@ -300,6 +301,70 @@ describe('SessionManager', () => {
     expect(children?.get('deep')?.activity).toBe('idle');
     expect(children?.get('coordinator')?.content.entries).toContainEqual(expect.objectContaining({ kind: 'childCompletion', childId: 'worker', stopReason: 'cancelled' }));
     expect(children?.get('sibling')?.activity).toBe('running');
+  });
+
+  describe('v1 child sessions', () => {
+    const CHILD = 'a17a6174ca801df56';
+    const task = 'Count the files.';
+
+    it("routes a v1 child's work to the child and its assignment to the parent, leaving the reply out of the parent", async () => {
+      const { manager } = setup({ fake: () => fakeAgent()
+        .onRequest(methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+        .onRequest(methods.agent.session.prompt, async ({ client }) => {
+          const notify = (sessionId: string, update: AcpSessionUpdate) => client.notify(methods.client.session.update, { sessionId, update });
+          await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: CHILD, title: 'Count files', description: 'general-purpose',
+            capabilities: { cancel: {} }, state: { state: 'running' } });
+          const message = { sessionUpdate: 'session_message', messageId: 'toolu_1', senderSessionId: FIRST_SESSION, recipientSessionId: CHILD,
+            content: [{ type: 'text', text: task }] } as const;
+          await notify(FIRST_SESSION, { ...message, content: [...message.content], recipientMessageId: 'toolu_1' });
+          await notify(CHILD, { ...message, content: [...message.content], senderMessageId: 'toolu_1' });
+          await notify(CHILD, { sessionUpdate: 'tool_call', toolCallId: 'shared', title: 'List files', status: 'completed' });
+          await notify(CHILD, { sessionUpdate: 'agent_message_chunk', messageId: 'child-answer', content: { type: 'text', text: 'Twelve files.' } });
+          await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: CHILD, state: { state: 'idle', stopReason: 'end_turn' } });
+          await notify(FIRST_SESSION, { sessionUpdate: 'session_message', messageId: 'toolu_1:reply', senderSessionId: CHILD, recipientSessionId: FIRST_SESSION,
+            content: [{ type: 'text', text: 'Reply for the parent.' }] });
+          await notify(FIRST_SESSION, { sessionUpdate: 'agent_message_chunk', messageId: 'parent', content: { type: 'text', text: 'Parent answer' } });
+          return { stopReason: 'end_turn' };
+        }) });
+      await manager.newSession('fake');
+      await manager.sendPrompt(address(FIRST_SESSION), 'Delegate');
+
+      const state = manager.sessionState(address(FIRST_SESSION));
+      const child = state?.children?.get(CHILD);
+      expect(child).toMatchObject({ parentId: FIRST_SESSION, activity: 'idle' });
+      const childContent = JSON.stringify(child?.content);
+      expect(childContent).toContain('List files');
+      expect(childContent).toContain('Twelve files.');
+      const parentContent = JSON.stringify(state?.content);
+      expect(parentContent).toContain('Parent answer');
+      expect(parentContent).not.toContain('List files');
+      expect(parentContent).not.toContain('Reply for the parent.');
+      expect(state?.content.entries.flatMap((entry) => entry.kind === 'turn' ? entry.parts.filter((part) => part.kind === 'childAssignment')
+        : entry.kind === 'childAssignment' ? [entry] : [])).toMatchObject([{ childId: CHILD, text: task }]);
+      expect(state?.content.entries.filter((entry) => entry.kind === 'childCompletion')).toMatchObject([
+        { childId: CHILD, stopReason: 'end_turn' },
+      ]);
+    });
+
+    it('cancels a running cancellable v1 child after the prompt response', async () => {
+      const cancelled = deferred<string>();
+      const { manager } = setup({ fake: () => fakeAgent()
+        .onRequest(methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+        .onNotification(methods.agent.session.cancel, ({ params }) => { cancelled.resolve(params.sessionId); })
+        .onRequest(methods.agent.session.prompt, async ({ client }) => {
+          await client.notify(methods.client.session.update, { sessionId: FIRST_SESSION, update: {
+            sessionUpdate: 'subagent_update', sessionId: CHILD, capabilities: { cancel: {} }, state: { state: 'running' } } });
+          return { stopReason: 'end_turn' };
+        }) });
+      await manager.newSession('fake');
+      const root = address(FIRST_SESSION);
+      await manager.sendPrompt(root, 'Delegate');
+      expect(manager.sessionState(root)?.children?.get(CHILD)?.activity).toBe('running');
+
+      await manager.cancelChildBranch(root, FIRST_SESSION, CHILD);
+
+      expect(await cancelled.promise).toBe(CHILD);
+    });
   });
 
   describe('Actively working includes background work and descendants', () => {
