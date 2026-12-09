@@ -114,6 +114,25 @@ const modelOption: V2.SessionConfigOption = {
 };
 
 describe('V2Driver', () => {
+  it('carries background work in a mirrored child state', async () => {
+    expect(await passedUp([SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: OTHER_SESSION_ID,
+      state: { state: 'idle', background: [{ type: 'terminal', terminalId: 'terminal' }] } }])).toEqual([
+      [SESSION_ID, { kind: 'childSession', childId: OTHER_SESSION_ID, activity: { state: 'idle', stopReason: null }, background: [{ kind: 'terminal', id: 'terminal' }] }],
+    ]);
+  });
+
+  it('carries reported background on idle and unknown snapshots, including an empty list', async () => {
+    expect(await passedUp(
+      [SESSION_ID, { sessionUpdate: 'state_update', state: 'idle', background: [
+        { type: 'terminal', terminalId: 'terminal' }, { type: 'tool_call', toolCallId: 'call' }, { type: 'subagent', sessionId: 'child' },
+      ] }],
+      [SESSION_ID, { sessionUpdate: 'state_update', state: 'unknown', background: [] }],
+    )).toEqual([
+      [SESSION_ID, { kind: 'foreground', state: 'idle', background: [{ kind: 'terminal', id: 'terminal' }, { kind: 'tool_call', id: 'call' }, { kind: 'subagent', id: 'child' }] }],
+      [SESSION_ID, { kind: 'activityUnknown', background: [] }],
+    ]);
+  });
+
   it('passes foreground snapshots up by session, including autonomous work and requires action', async () => {
     expect(await passedUp(
       [SESSION_ID, { sessionUpdate: 'state_update', state: 'idle' }],
@@ -124,7 +143,7 @@ describe('V2Driver', () => {
       [SESSION_ID, { kind: 'foreground', state: 'idle' }],
       [SESSION_ID, { kind: 'foreground', state: 'running' }],
       [OTHER_SESSION_ID, { kind: 'foreground', state: 'requiresAction' }],
-      [SESSION_ID, { kind: 'foreground', state: 'idle', outcome: 'cancelled' }],
+      [SESSION_ID, { kind: 'foreground', state: 'idle', outcome: 'cancelled', stopReason: 'cancelled' }],
     ]);
   });
 
@@ -428,7 +447,7 @@ describe('V2Driver', () => {
       await driver.listSessions({});
       expect(updates).toEqual([
         [SESSION_ID, { kind: 'foreground', state: 'running' }],
-        [SESSION_ID, { kind: 'foreground', state: 'idle' }],
+        [SESSION_ID, { kind: 'foreground', state: 'idle', stopReason: 'end_turn' }],
         [SESSION_ID, { kind: 'promptMessage', messageId: 'other', text: 'external' }],
       ]);
     });
@@ -816,7 +835,7 @@ describe('V2Driver', () => {
       expect(updates).toEqual([...replay,
         [SESSION_ID, { kind: 'foreground', state: 'running' }],
         [SESSION_ID, { kind: 'agentText', messageId: 'a1', text: 'Done' }],
-        [SESSION_ID, { kind: 'foreground', state: 'idle' }],
+        [SESSION_ID, { kind: 'foreground', state: 'idle', stopReason: 'end_turn' }],
         ...replay]);
     });
 

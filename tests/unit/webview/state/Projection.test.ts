@@ -284,6 +284,19 @@ it('applies addressed text appends without replacing untouched entries or parts'
   expect(after.parts[1]).toEqual({ kind: 'message', messageId: 'm1', text: 'Partial answer' });
 });
 
+it('removes only the terminal named by a patch', () => {
+  const first = update(initialState, { ...snapshot, terminals: [
+    { terminalId: 'released', text: 'Finished output', truncated: false, exitStatus: null },
+    { terminalId: 'retained', text: 'Retained output', truncated: false, exitStatus: null },
+  ] }, 0).state;
+  const { state } = update(first, { type: 'contentPatch', target, base: 0, revision: 1, currentTurn: 2, nextId: 3, usage: null,
+    patches: [{ kind: 'removeTerminal', terminalId: 'released' }],
+  }, 1);
+  expect(state.transcript.terminals).toEqual(new Map([
+    ['retained', { text: 'Retained output', truncated: false, exitStatus: null }],
+  ]));
+});
+
 it('rejects duplicate appends and requests recovery for a current-target base mismatch', () => {
   const first = update(initialState, snapshot, 0).state;
   const patch: ExtensionToWebviewMessage = { type: 'contentPatch', target, base: 0, revision: 1, currentTurn: 2, nextId: 3, usage: null,
@@ -349,6 +362,25 @@ it('preserves user thought expansion when a content replacement ends the thought
     ] }],
   }, 1);
   expect(result.state.transcript.entries[0]).toMatchObject({ parts: [{ text: 'More thought', endedAt: 1000, open: false }] });
+});
+
+it.each(['clearTranscript', 'loadSessionStart'] as const)('discards disclosure overrides on %s after the entries are removed', (type) => {
+  const first = update(initialState, { ...snapshot, entries: [{ kind: 'turn', id: 2, parts: [
+    { kind: 'thought', messageId: 'r1', text: 'Thought', startedAt: 0, endedAt: null, open: true },
+    { kind: 'toolCalls', collapsed: false, toolCalls: [{ toolCallId: 't1', title: 'Call', status: 'running', content: [], open: false }] },
+  ] }] }, 0).state;
+  const thoughtClosed = update(first, { type: 'thoughtToggled', turnId: 2, part: 0, open: false }, 0).state;
+  const groupClosed = update(thoughtClosed, { type: 'toolCallsToggled', turnId: 2, part: 1 }, 0).state;
+  const empty = update(groupClosed, { type: 'contentPatch', target, base: 0, revision: 1, currentTurn: null, nextId: 3, usage: null,
+    patches: [{ kind: 'spliceEntries', index: 0, remove: 1, entries: [] }],
+  }, 1).state;
+  expect(empty.transcript.thoughtOverrides.size).toBe(1);
+  expect(empty.transcript.toolGroupOverrides.size).toBe(1);
+
+  const reset = update(empty, { type }, 2).state.transcript;
+  expect(reset.thoughtOverrides.size).toBe(0);
+  expect(reset.toolGroupOverrides.size).toBe(0);
+  expect(reset.followRequests).toBe(empty.transcript.followRequests + (type === 'clearTranscript' ? 1 : 0));
 });
 
 it('keeps compaction expansion during summary patches and closes on completion', () => {

@@ -4,6 +4,7 @@ import { agent, methods, RequestError } from '@agentclientprotocol/sdk';
 import type {
   AgentApp,
   AuthMethod as AcpAuthMethod,
+  SessionUpdate as AcpSessionUpdate,
 } from '@agentclientprotocol/sdk';
 import * as V2 from '@agentclientprotocol/sdk/experimental/v2';
 import {
@@ -16,6 +17,7 @@ import { ConnectionManager } from '@/core/acp/ConnectionManager';
 import { SessionUpdateHandler } from '@/core/sessions/UpdateHandler';
 import type { SessionLoad } from '@/core/sessions/UpdateHandler';
 import { Reviews } from '@/core/review/Reviews';
+import type { SessionContent } from '@/core/sessions/Content';
 import { AgentManager, commandNotFound, type AgentConfigEntry } from '@/core/AgentManager';
 import { deferred } from '@tests/unit/core/ChatViewControllerTestSupport';
 import {
@@ -51,6 +53,518 @@ const LAST_PAGE_SESSION = '59e34b91-76f2-4b5b-9a78-73382d3fe8b1';
 const KEPT_SESSION = '1468854e-6b9b-4e7a-89e0-9f7b8771bdd7';
 
 describe('SessionManager', () => {
+  it('cancels a listed terminal and tool call using the reporting session and current item capabilities', async () => {
+    const requests: unknown[] = [];
+    const { manager } = setup({ fake: () => fakeV2Agent()
+      .onRequest(V2.methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+      .onRequest(V2.methods.agent.terminal.cancel, ({ params }) => { requests.push(params); return {}; })
+      .onRequest(V2.methods.agent.toolCall.cancel, ({ params }) => { requests.push(params); return {}; })
+      .onRequest(V2.methods.agent.session.prompt, async ({ client }) => {
+        const notify = (sessionId: string, update: V2.SessionUpdate) => client.notify(V2.methods.client.session.update, { sessionId, update });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+        await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'child' });
+        await notify('child', { sessionUpdate: 'terminal_update', terminalId: 'same', capabilities: { cancel: {} } });
+        await notify('child', { sessionUpdate: 'tool_call_update', toolCallId: 'same', capabilities: { cancel: {} }, status: 'paused' });
+        await notify('child', { sessionUpdate: 'tool_call_update', toolCallId: 'revoked', capabilities: { cancel: {} } });
+        await notify('child', { sessionUpdate: 'tool_call_update', toolCallId: 'revoked', capabilities: {} });
+        await notify('child', { sessionUpdate: 'terminal_update', terminalId: 'unlisted', capabilities: { cancel: {} } });
+        await notify('child', { sessionUpdate: 'state_update', state: 'idle', background: [
+          { type: 'terminal', terminalId: 'same' }, { type: 'tool_call', toolCallId: 'same' }, { type: 'tool_call', toolCallId: 'revoked' },
+        ] });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle' });
+        return { messageId: 'prompt' };
+      }) });
+    await manager.newSession('fake');
+    const root = address(FIRST_SESSION);
+    await manager.sendPrompt(root, 'Delegate');
+    await manager.cancelBackgroundWork(root, FIRST_SESSION, { kind: 'terminal', id: 'same' });
+    await manager.cancelBackgroundWork(root, 'child', { kind: 'terminal', id: 'unlisted' });
+    await manager.cancelBackgroundWork(root, 'child', { kind: 'tool_call', id: 'revoked' });
+    await manager.cancelBackgroundWork(root, 'child', { kind: 'terminal', id: 'same' });
+    await manager.cancelBackgroundWork(root, 'child', { kind: 'tool_call', id: 'same' });
+    expect(requests).toEqual([{ sessionId: 'child', terminalId: 'same' }, { sessionId: 'child', toolCallId: 'same' }]);
+    expect(manager.sessionState(root)?.children?.get('child')?.background).toHaveLength(3);
+  });
+
+  it.each(['live', 'Load'] as const)('keeps confirmed assignments in the immediate parent transcript on %s', async (mode) => {
+    const { manager } = setup({ fake: () => fakeV2Agent()
+      .onRequest(V2.methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+      .onRequest(V2.methods.agent.session.resume, async ({ client }) => {
+        await report((sessionId, update) => client.notify(V2.methods.client.session.update, { sessionId, update }));
+        return {};
+      })
+      .onRequest(V2.methods.agent.session.prompt, async ({ client }) => {
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION, update: { sessionUpdate: 'state_update', state: 'running' } });
+        await report((sessionId, update) => client.notify(V2.methods.client.session.update, { sessionId, update }));
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION, update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } });
+        return { messageId: 'prompt' };
+      }) });
+  async function report(notify: (sessionId: string, update: V2.SessionUpdate) => Promise<void>) {
+    await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'child', title: 'Inspect' });
+    await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'unassigned', title: 'Available' });
+    await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'child', title: 'Inspect fixtures' });
+      await notify('child', { sessionUpdate: 'subagent_update', sessionId: 'nested', title: 'Inspect' });
+      const first = { sessionUpdate: 'session_message', messageId: 'first', senderSessionId: FIRST_SESSION, recipientSessionId: 'child',
+        content: [{ type: 'text', text: 'Read fixtures.' }] } as const;
+      await notify(FIRST_SESSION, { ...first, content: [...first.content] });
+      await notify('child', { ...first, content: [...first.content] });
+      await notify(FIRST_SESSION, { sessionUpdate: 'session_message', messageId: 'first', content: [{ type: 'text', text: 'Read all fixtures.' }] });
+      await notify(FIRST_SESSION, { sessionUpdate: 'session_message_chunk', messageId: 'second', content: { type: 'text', text: 'Check' } });
+      await notify(FIRST_SESSION, { sessionUpdate: 'session_message', messageId: 'second', senderSessionId: FIRST_SESSION, recipientSessionId: 'child' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'session_message_chunk', messageId: 'second', content: { type: 'text', text: ' tests.' } });
+      await notify(FIRST_SESSION, { sessionUpdate: 'session_message_chunk', messageId: 'second', content: { type: 'text', text: 'Private.', annotations: { audience: ['assistant'] } } });
+      await notify('child', { ...first, senderSessionId: 'child', recipientSessionId: 'nested', content: [{ type: 'text', text: 'Read one test.' }] });
+      await notify(FIRST_SESSION, { ...first, messageId: 'bad', recipientSessionId: 'nested', content: [{ type: 'text', text: 'Not a direct child.' }] });
+    }
+    if (mode === 'Load') { await manager.loadSession('fake', FIRST_SESSION); }
+    else {
+      await manager.newSession('fake');
+      await manager.sendPrompt(address(FIRST_SESSION), 'Delegate');
+    }
+    const state = manager.sessionState(address(FIRST_SESSION));
+    const assignments = (content: SessionContent | undefined) => content?.entries
+      .flatMap((entry) => entry.kind === 'turn' ? entry.parts.filter((part) => part.kind === 'childAssignment')
+        : entry.kind === 'childAssignment' ? [entry] : []);
+    expect(assignments(state?.content)).toMatchObject([
+      { kind: 'childAssignment', childId: 'child', text: 'Read all fixtures.' },
+      { kind: 'childAssignment', childId: 'unassigned', text: null },
+      { kind: 'childAssignment', childId: 'child', text: 'Check tests.' },
+    ]);
+    expect(assignments(state?.children?.get('child')?.content)).toMatchObject([
+      { kind: 'childAssignment', childId: 'nested', text: 'Read one test.' },
+    ]);
+  });
+
+  it('associates live descendant file evidence with the root review without sharing tool call IDs', async () => {
+    const edit = (path: string): V2.SessionUpdate => ({
+      sessionUpdate: 'tool_call_update', toolCallId: 'shared', title: 'Edit', status: 'in_progress',
+      content: [{ type: 'diff', changes: [{ operation: 'modify', path, fileType: 'text' }],
+        patch: { format: 'git_patch', text: `--- ${path}\n+++ ${path}\n@@ -1 +1 @@\n-before\n+after\n` } }],
+    });
+    const completed = { sessionUpdate: 'tool_call_update', toolCallId: 'shared', status: 'completed' } as const;
+    const { manager, updates } = setup({ fake: () => fakeV2Agent()
+      .onRequest(V2.methods.agent.session.resume, async ({ client }) => {
+        const notify = (sessionId: string, update: V2.SessionUpdate) => client.notify(V2.methods.client.session.update, { sessionId, update });
+        await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'amber' });
+        await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'indigo' });
+        await notify('amber', { sessionUpdate: 'subagent_update', sessionId: 'nested' });
+        await notify('amber', { ...edit('/work/historical.ts'), status: 'completed' });
+        await notify('indigo', { ...edit('/work/replayed-pending.ts'), toolCallId: 'replayed-pending' });
+        for (const id of [FIRST_SESSION, 'amber', 'indigo', 'nested']) { await notify(id, { sessionUpdate: 'replay_complete' }); }
+        return {};
+      })
+      .onRequest(V2.methods.agent.session.prompt, async ({ client }) => {
+        const notify = (sessionId: string, update: V2.SessionUpdate) => client.notify(V2.methods.client.session.update, { sessionId, update });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+        await notify('indigo', { ...completed, toolCallId: 'replayed-pending' });
+        await notify('amber', edit('/work/amber.ts'));
+        await notify('indigo', edit('/work/indigo.ts'));
+        await notify('nested', edit('/work/nested.ts'));
+        for (const id of ['indigo', 'amber', 'nested']) { await notify(id, completed); }
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+        return { messageId: 'prompt' };
+      }) });
+    const read = vi.fn(async (_path: string) => 'after\n');
+    const reviews = new Reviews({ read, restore: async () => {}, watch: () => ({ dispose() {} }), snapshot: () => undefined,
+      applyEdit: async () => { throw new Error('Unexpected edit'); }, save: async () => { throw new Error('Unexpected save'); },
+    }, manager);
+    onTestFinished(() => reviews.dispose());
+    manager.on('active-session-changed', (registration) => reviews.activeSessionChanged(registration));
+    manager.on('session-load-start', (load) => reviews.loadStarted(load));
+    manager.on('session-load-end', (load) => reviews.loadEnded(load));
+    const taking: Promise<void>[] = [];
+    const reporters: string[] = [];
+    updates.addListener(({ input }) => {
+      if (input.update.kind === 'toolCall') { reporters.push(input.origin.identity.sessionId); }
+      taking.push(reviews.handleSessionUpdate(input));
+    });
+
+    await manager.loadSession('fake', FIRST_SESSION);
+    await Promise.all(taking);
+    expect(read).not.toHaveBeenCalled();
+    await manager.sendPrompt(address(FIRST_SESSION), 'Delegate edits');
+    await Promise.all(taking);
+
+    expect(reviews.shown()?.files().map(({ path, baseline }) => [path, baseline])).toEqual([
+      ['/work/indigo.ts', 'before\n'], ['/work/amber.ts', 'before\n'], ['/work/nested.ts', 'before\n'],
+    ]);
+    expect(reporters).toEqual(['indigo', 'amber', 'indigo', 'nested', 'indigo', 'amber', 'nested']);
+    for (const id of ['amber', 'indigo', 'nested']) { expect(reviews.summary(address(id)).fileCount).toBe(0); }
+    expect(JSON.stringify(manager.sessionState(address(FIRST_SESSION))?.content)).not.toContain('shared');
+  });
+
+  it('keeps interleaved child tool output out of its immediate parent transcript', async () => {
+    const cancelled = deferred<string>();
+    const { manager } = setup({ fake: () => fakeV2Agent()
+      .onRequest(V2.methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+      .onNotification(V2.methods.agent.session.cancel, ({ params }) => { cancelled.resolve(params.sessionId); })
+      .onRequest(V2.methods.agent.session.prompt, async ({ client }) => {
+        const notify = (sessionId: string, update: V2.SessionUpdate) =>
+          client.notify(V2.methods.client.session.update, { sessionId, update });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+        await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'amber' });
+        await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'indigo' });
+        await notify('amber', { sessionUpdate: 'subagent_update', sessionId: 'nested' });
+        await notify('amber', { sessionUpdate: 'state_update', state: 'running' });
+        await notify('indigo', { sessionUpdate: 'state_update', state: 'running' });
+        for (const [sessionId, title] of [['amber', 'Read amber'], ['indigo', 'Read indigo'], ['nested', 'Read nested']] as const) {
+          await notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'shared', title, status: 'pending' });
+        }
+        await notify('indigo', { sessionUpdate: 'tool_call_update', toolCallId: 'shared', status: 'completed' });
+        await notify('amber', { sessionUpdate: 'tool_call_update', toolCallId: 'shared', status: 'failed' });
+        await notify(FIRST_SESSION, { sessionUpdate: 'agent_message_chunk', messageId: 'parent', content: { type: 'text', text: 'Parent answer' } });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+        await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'indigo', state: { state: 'idle', stopReason: 'max_tokens' } });
+        await notify('indigo', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'max_tokens' });
+        return { messageId: 'prompt' };
+      }) });
+    await manager.newSession('fake');
+    await manager.sendPrompt(address(FIRST_SESSION), 'Delegate');
+    await manager.cancelTurn(address(FIRST_SESSION));
+    expect(await cancelled.promise).toBe(FIRST_SESSION);
+
+    const state = manager.sessionState(address(FIRST_SESSION));
+    expect(state).toBeDefined();
+    const children = state?.children;
+    expect([...children?.keys() ?? []]).toEqual(['amber', 'indigo', 'nested']);
+    for (const [id, parentId, title, status] of [
+      ['amber', FIRST_SESSION, 'Read amber', 'failed'],
+      ['indigo', FIRST_SESSION, 'Read indigo', 'completed'],
+      ['nested', 'amber', 'Read nested', 'pending'],
+    ] as const) {
+      expect(children?.get(id)).toMatchObject({ parentId, content: { entries: [
+        ...(id === 'amber' ? [{ kind: 'childAssignment', childId: 'nested', text: null }] : []),
+        { kind: 'turn', parts: [{
+        kind: 'toolCalls', toolCalls: [{ toolCallId: 'shared', title, status }],
+      }] }] } });
+    }
+    expect(JSON.stringify(state?.content)).toContain('Parent answer');
+    expect(JSON.stringify(state?.content)).not.toContain('shared');
+    expect(children?.get('amber')).toHaveProperty('activity', 'running');
+    expect(children?.get('indigo')).toHaveProperty('activity', 'idle');
+    expect(state?.content.entries.filter((entry) => entry.kind === 'childCompletion')).toMatchObject([
+      { childId: 'indigo', stopReason: 'max_tokens' },
+    ]);
+  });
+
+  it('cancels only eligible active sessions in the selected branch while the root stays idle', async () => {
+    const cancellations: string[] = [];
+    const { manager } = setup({ fake: () => fakeV2Agent()
+      .onRequest(V2.methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+      .onNotification(V2.methods.agent.session.cancel, ({ params }) => { cancellations.push(params.sessionId); })
+      .onRequest(V2.methods.agent.session.prompt, async ({ client, params }) => {
+        const notify = (sessionId: string, update: V2.SessionUpdate) =>
+          client.notify(V2.methods.client.session.update, { sessionId, update });
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+        const delegating = params.prompt.some((item) => item.type === 'text' && item.text === 'Delegate');
+        if (delegating) {
+          const capabilities = { cancel: {} };
+          await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'coordinator', capabilities });
+          await notify('coordinator', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+          for (const id of ['worker', 'deep', 'withdrawn', 'cleared', 'idle', 'sibling']) {
+            const parent = id === 'deep' ? 'worker' : id === 'sibling' ? FIRST_SESSION : 'coordinator';
+            await notify(parent, { sessionUpdate: 'subagent_update', sessionId: id, capabilities });
+            if (id !== 'idle') {
+              await notify(id, id === 'deep' ? { sessionUpdate: 'state_update', state: 'requires_action' }
+                : { sessionUpdate: 'state_update', state: 'running' });
+            }
+          }
+          await notify('coordinator', { sessionUpdate: 'subagent_update', sessionId: 'worker', title: 'Updated title' });
+          await notify('coordinator', { sessionUpdate: 'subagent_update', sessionId: 'withdrawn', capabilities: {} });
+          await notify('coordinator', { sessionUpdate: 'subagent_update', sessionId: 'cleared', capabilities: null });
+        } else {
+          for (const id of cancellations) {
+            await notify(id, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' });
+          }
+        }
+        await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+        if (delegating) {
+          await notify('worker', { sessionUpdate: 'agent_message_chunk', messageId: 'background', content: { type: 'text', text: 'Still working' } });
+        }
+        return { messageId: 'prompt' };
+      }) });
+    await manager.newSession('fake');
+    const root = address(FIRST_SESSION);
+    await manager.sendPrompt(root, 'Delegate');
+    expect(manager.hasForegroundWork(root)).toBe(false);
+    expect(manager.sessionStatus(root)).toBe('working');
+    await manager.cancelChildBranch(root, FIRST_SESSION, FIRST_SESSION);
+    await manager.cancelChildBranch(root, FIRST_SESSION, 'worker');
+    await manager.cancelChildBranch(root, FIRST_SESSION, 'coordinator');
+    expect(manager.sessionState(root)?.children?.get('worker')?.activity).toBe('running');
+    expect(manager.sessionState(root)?.children?.get('deep')?.activity).toBe('requiresAction');
+    // The prompt response is a barrier for preceding notifications on this connection.
+    await manager.sendPrompt(root, 'Keep going');
+    expect(cancellations.sort()).toEqual(['deep', 'worker']);
+    const children = manager.sessionState(root)?.children;
+    expect(children?.get('worker')?.activity).toBe('idle');
+    expect(children?.get('deep')?.activity).toBe('idle');
+    expect(children?.get('coordinator')?.content.entries).toContainEqual(expect.objectContaining({ kind: 'childCompletion', childId: 'worker', stopReason: 'cancelled' }));
+    expect(children?.get('sibling')?.activity).toBe('running');
+  });
+
+  describe('v1 child sessions', () => {
+    const CHILD = 'a17a6174ca801df56';
+    const task = 'Count the files.';
+
+    it("routes a v1 child's work to the child and its assignment to the parent, leaving the reply out of the parent", async () => {
+      const { manager } = setup({ fake: () => fakeAgent()
+        .onRequest(methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+        .onRequest(methods.agent.session.prompt, async ({ client }) => {
+          const notify = (sessionId: string, update: AcpSessionUpdate) => client.notify(methods.client.session.update, { sessionId, update });
+          await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: CHILD, title: 'Count files', description: 'general-purpose',
+            capabilities: { cancel: {} }, state: { state: 'running' } });
+          const message = { sessionUpdate: 'session_message', messageId: 'toolu_1', senderSessionId: FIRST_SESSION, recipientSessionId: CHILD,
+            content: [{ type: 'text', text: task }] } as const;
+          await notify(FIRST_SESSION, { ...message, content: [...message.content], recipientMessageId: 'toolu_1' });
+          await notify(CHILD, { ...message, content: [...message.content], senderMessageId: 'toolu_1' });
+          await notify(CHILD, { sessionUpdate: 'tool_call', toolCallId: 'shared', title: 'List files', status: 'completed' });
+          await notify(CHILD, { sessionUpdate: 'agent_message_chunk', messageId: 'child-answer', content: { type: 'text', text: 'Twelve files.' } });
+          await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: CHILD, state: { state: 'idle', stopReason: 'end_turn' } });
+          await notify(FIRST_SESSION, { sessionUpdate: 'session_message', messageId: 'toolu_1:reply', senderSessionId: CHILD, recipientSessionId: FIRST_SESSION,
+            content: [{ type: 'text', text: 'Reply for the parent.' }] });
+          await notify(FIRST_SESSION, { sessionUpdate: 'agent_message_chunk', messageId: 'parent', content: { type: 'text', text: 'Parent answer' } });
+          return { stopReason: 'end_turn' };
+        }) });
+      await manager.newSession('fake');
+      await manager.sendPrompt(address(FIRST_SESSION), 'Delegate');
+
+      const state = manager.sessionState(address(FIRST_SESSION));
+      const child = state?.children?.get(CHILD);
+      expect(child).toMatchObject({ parentId: FIRST_SESSION, activity: 'idle' });
+      const childContent = JSON.stringify(child?.content);
+      expect(childContent).toContain('List files');
+      expect(childContent).toContain('Twelve files.');
+      const parentContent = JSON.stringify(state?.content);
+      expect(parentContent).toContain('Parent answer');
+      expect(parentContent).not.toContain('List files');
+      expect(parentContent).not.toContain('Reply for the parent.');
+      expect(state?.content.entries.flatMap((entry) => entry.kind === 'turn' ? entry.parts.filter((part) => part.kind === 'childAssignment')
+        : entry.kind === 'childAssignment' ? [entry] : [])).toMatchObject([{ childId: CHILD, text: task }]);
+      expect(state?.content.entries.filter((entry) => entry.kind === 'childCompletion')).toMatchObject([
+        { childId: CHILD, stopReason: 'end_turn' },
+      ]);
+    });
+
+    it('cancels a running cancellable v1 child after the prompt response', async () => {
+      const cancelled = deferred<string>();
+      const { manager } = setup({ fake: () => fakeAgent()
+        .onRequest(methods.agent.session.new, () => ({ sessionId: FIRST_SESSION }))
+        .onNotification(methods.agent.session.cancel, ({ params }) => { cancelled.resolve(params.sessionId); })
+        .onRequest(methods.agent.session.prompt, async ({ client }) => {
+          await client.notify(methods.client.session.update, { sessionId: FIRST_SESSION, update: {
+            sessionUpdate: 'subagent_update', sessionId: CHILD, capabilities: { cancel: {} }, state: { state: 'running' } } });
+          return { stopReason: 'end_turn' };
+        }) });
+      await manager.newSession('fake');
+      const root = address(FIRST_SESSION);
+      await manager.sendPrompt(root, 'Delegate');
+      expect(manager.sessionState(root)?.children?.get(CHILD)?.activity).toBe('running');
+
+      await manager.cancelChildBranch(root, FIRST_SESSION, CHILD);
+
+      expect(await cancelled.promise).toBe(CHILD);
+    });
+  });
+
+  describe('Actively working includes background work and descendants', () => {
+    async function background(unselected = true) {
+      let client!: V2.AgentContext;
+      const { manager, chatView, posted } = setup({ fake: () => fakeV2Agent()
+        .onRequest(V2.methods.agent.session.list, () => ({ sessions: [] }))
+        .onRequest(V2.methods.agent.session.new, ({ client: connected }) => { client = connected; return { sessionId: FIRST_SESSION }; }) });
+      const session = await manager.newSession('fake');
+      if (unselected) {
+        chatView.sessionTabs.open({ ...session, sessionId: SECOND_SESSION });
+        chatView.notifyTabsChanged();
+      }
+      const root = address(FIRST_SESSION);
+      return {
+        manager, chatView, root,
+        async notify(sessionId: string, update: V2.SessionUpdate) {
+          await client.notify(V2.methods.client.session.update, { sessionId, update });
+          // The list response is a barrier for preceding notifications on this connection.
+          await manager.listSessions('fake');
+        },
+        openSecondTab() {
+          chatView.sessionTabs.open({ ...session, sessionId: SECOND_SESSION });
+          chatView.notifyTabsChanged();
+        },
+        tabStatus: () => (posted.filter((message) => message.type === 'sessionTabs').at(-1) as { tabs: { status: string }[] } | undefined)?.tabs[0]?.status,
+      };
+    }
+    const terminal = [{ type: 'terminal', terminalId: 'tests' }] as const;
+
+    it('reports working while the root background list is not empty, then the check when it empties', async () => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', background: [...terminal] });
+      expect(manager.hasForegroundWork(root)).toBe(false);
+      expect(manager.sessionStatus(root)).toBe('working');
+      expect(tabStatus()).toBe('working');
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('completed');
+      expect(tabStatus()).toBe('completed');
+    });
+
+    it.each(['running', 'requires_action'] as const)('reports working while a grandchild reports %s under an idle child', async (state) => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'subagent_update', sessionId: 'coordinator' });
+      await notify('coordinator', { sessionUpdate: 'state_update', state: 'running' });
+      await notify('coordinator', { sessionUpdate: 'subagent_update', sessionId: 'worker' });
+      await notify('worker', state === 'running' ? { sessionUpdate: 'state_update', state } : { sessionUpdate: 'state_update', state });
+      await notify('coordinator', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+      expect(manager.hasForegroundWork(root)).toBe(false);
+      expect(manager.sessionStatus(root)).toBe('working');
+      expect(tabStatus()).toBe('working');
+      await notify('worker', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+      expect(manager.sessionStatus(root)).toBe('completed');
+      expect(tabStatus()).toBe('completed');
+    });
+
+    it('shows the check after a cancelled root turn once its remaining background work stops', async () => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled', background: [...terminal] });
+      expect(manager.sessionStatus(root)).toBe('working');
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('completed');
+      expect(tabStatus()).toBe('completed');
+    });
+
+    it('keeps a cancelled root turn quiet when nothing remains running', async () => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled', background: [] });
+      expect(manager.sessionStatus(root)).toBe('quiet');
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('quiet');
+      expect(tabStatus()).toBe('quiet');
+    });
+
+    it('reports a failed root turn only after its background work stops', async () => {
+      const { manager, root, notify, tabStatus } = await background();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'error',
+        error: { code: -32603, message: 'The model crashed' }, background: [...terminal] });
+      expect(manager.sessionStatus(root)).toBe('working');
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('failed');
+      expect(tabStatus()).toBe('failed');
+    });
+
+    it('keeps the check for a tab that was selected during background work and left before it stopped', async () => {
+      const { manager, root, notify, openSecondTab, tabStatus } = await background(false);
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', background: [...terminal] });
+      expect(tabStatus()).toBe('working');
+      openSecondTab();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('completed');
+      expect(tabStatus()).toBe('completed');
+    });
+
+    it('shows no check when background work stops while the tab is selected', async () => {
+      const { manager, root, notify, openSecondTab, tabStatus } = await background(false);
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'running' });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', background: [...terminal] });
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(tabStatus()).toBe('quiet');
+      openSecondTab();
+      await notify(FIRST_SESSION, { sessionUpdate: 'state_update', state: 'idle', background: [] });
+      expect(manager.sessionStatus(root)).toBe('quiet');
+      expect(tabStatus()).toBe('quiet');
+    });
+  });
+
+  it.each([true, false])('publishes staged v2 child history only if Load succeeds (%s)', async (succeeds) => {
+    const loaded = deferred<undefined>();
+    const finish = deferred<undefined>();
+    const { manager } = setup({ fake: () => fakeV2Agent()
+      .onRequest(V2.methods.agent.session.resume, async ({ client }) => {
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'replayed-child', capabilities: { cancel: {} }, state: { state: 'running' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'history-only', state: { state: 'running' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'mirror-only', state: { state: 'running' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'replayed-child',
+          update: { sessionUpdate: 'tool_call_update', toolCallId: 'read', title: 'Replay only', status: 'completed' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'finished-first', state: { state: 'running' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'session_message', messageId: 'original', senderSessionId: FIRST_SESSION,
+            recipientSessionId: 'replayed-child', content: [{ type: 'text', text: 'Original task' }] } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'replayed-child',
+          update: { sessionUpdate: 'subagent_update', sessionId: 'nested', state: { state: 'running' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'nested',
+          update: { sessionUpdate: 'tool_call_update', toolCallId: 'read', status: 'completed' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'agent_message_chunk', messageId: 'replayed-parent', content: { type: 'text', text: 'Parent replay between stops' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'session_message', messageId: 'later', senderSessionId: FIRST_SESSION,
+            recipientSessionId: 'replayed-child', content: [{ type: 'text', text: 'Later task' }] } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'finished-first', state: { state: 'idle', stopReason: 'end_turn' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'finished-first', update: { sessionUpdate: 'replay_complete' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'replayed-child', state: { state: 'idle', stopReason: 'cancelled' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'replayed-child', state: { state: 'running' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'replayed-child', state: { state: 'idle', stopReason: 'end_turn' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'replayed-child',
+          update: { sessionUpdate: 'subagent_update', sessionId: 'nested', state: { state: 'idle', stopReason: 'end_turn' } } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'nested', update: { sessionUpdate: 'replay_complete' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'replayed-child', update: { sessionUpdate: 'replay_complete' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'history-only', update: { sessionUpdate: 'replay_complete' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'mirror-only', update: { sessionUpdate: 'replay_complete' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: 'replayed-child',
+          update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION, update: { sessionUpdate: 'replay_complete' } });
+        await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION,
+          update: { sessionUpdate: 'subagent_update', sessionId: 'mirror-only', capabilities: { cancel: {} }, state: { state: 'idle', stopReason: 'end_turn' } } });
+        loaded.resolve(undefined);
+        await finish.promise;
+        if (!succeeds) { throw new V2.RequestError(-32603, 'Incomplete child replay'); }
+        return {};
+      }) });
+    const loading = manager.loadSession('fake', FIRST_SESSION);
+    const settled = succeeds ? loading : expect(loading).rejects.toThrow('Incomplete child replay');
+    await loaded.promise;
+    try {
+      expect(manager.sessionState(address(FIRST_SESSION))?.children).toBeUndefined();
+    } finally { finish.resolve(undefined); }
+    await settled;
+    const child = manager.sessionState(address(FIRST_SESSION))?.children?.get('replayed-child');
+    if (succeeds) {
+      expect(child).toMatchObject({ parentId: FIRST_SESSION, activity: 'idle', cancellable: false });
+      expect(JSON.stringify(child?.content)).toContain('Replay only');
+      expect(child?.content.entries).toMatchObject([{ kind: 'turn', parts: [
+        { kind: 'toolCalls', toolCalls: [{ title: 'Replay only' }] },
+        { kind: 'childAssignment', childId: 'nested', text: null },
+        { kind: 'childCompletion', childId: 'nested', stopReason: 'end_turn', toolCallCount: 1 },
+      ] }]);
+      expect(manager.sessionState(address(FIRST_SESSION))?.children?.get('history-only')).toMatchObject({ activity: null });
+      expect(manager.sessionState(address(FIRST_SESSION))?.children?.get('mirror-only')).toMatchObject({ activity: 'idle', cancellable: true });
+      expect(manager.sessionState(address(FIRST_SESSION))?.content.entries).toMatchObject([
+        { kind: 'childAssignment', childId: 'replayed-child', text: 'Original task' },
+        { kind: 'childCompletion', childId: 'replayed-child', stopReason: 'cancelled', toolCallCount: 2 },
+        { kind: 'childCompletion', childId: 'replayed-child', stopReason: 'end_turn', toolCallCount: 2 },
+        { kind: 'childAssignment', childId: 'history-only', text: null },
+        { kind: 'childAssignment', childId: 'mirror-only', text: null },
+        { kind: 'childAssignment', childId: 'finished-first', text: null },
+        { kind: 'childCompletion', childId: 'finished-first', stopReason: 'end_turn' },
+        { kind: 'turn', parts: [
+          { kind: 'message', text: 'Parent replay between stops' },
+          { kind: 'childAssignment', childId: 'replayed-child', text: 'Later task' },
+        ] },
+      ]);
+    } else { expect(child).toBeUndefined(); }
+  });
+
   it.each([undefined, 'unknown'] as const)('holds automatic queue release after a v2 restart with activity %s', async (snapshot) => {
     const prompts: string[] = [];
     const { manager } = setup({ fake: () => fakeV2Agent()
@@ -782,9 +1296,7 @@ describe('SessionManager', () => {
     await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION, update: { sessionUpdate: 'state_update', state: 'requires_action' } });
     await manager.listSessions('fake');
     await chatView.handleMessage({ type: 'ready' });
-    const snapshot = [...posted].reverse().flatMap((message) => message.type === 'viewSnapshot' ? message.content ? [message.content] : [] : message.type === 'contentSnapshot' ? [message] : [])[0];
-    if (!snapshot) { throw new Error('Missing projection'); }
-    await chatView.handleMessage({ type: 'cancelTurn', target: snapshot.target });
+    await chatView.handleMessage({ type: 'cancelTurn', target: promptTarget(posted) });
     expect(await cancelled).toBe(FIRST_SESSION);
     expect(chatView.hasRunningTurn).toBe(true);
     await client.notify(V2.methods.client.session.update, { sessionId: FIRST_SESSION, update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' } });

@@ -173,6 +173,22 @@ interface PresentedToolCall {
   readonly markdownRevision?: number;
 }
 
+interface PresentedChildCompletion {
+  readonly kind: 'childCompletion';
+  readonly id: number;
+  readonly childId: string;
+  readonly stopReason: string | null;
+  readonly descendantsActive?: true;
+  readonly toolCallCount?: number;
+}
+
+interface PresentedChildAssignment {
+  readonly kind: 'childAssignment';
+  readonly id: number;
+  readonly childId: string;
+  readonly text: string | null;
+}
+
 type PresentedPart =
   | { readonly kind: 'message'; readonly messageId: string | null; readonly text: string; readonly markdownRevision?: number }
   | ({ readonly kind: 'image'; readonly messageId: string | null } & Readonly<ImagePresentation>)
@@ -180,10 +196,11 @@ type PresentedPart =
     readonly open: boolean; readonly markdownRevision?: number; readonly imageSrc?: string | null; readonly imageReference?: true; readonly imageFallback?: string }
   | { readonly kind: 'toolCalls'; readonly toolCalls: readonly PresentedToolCall[]; readonly collapsed: boolean }
   | { readonly kind: 'plan'; readonly steps: readonly PlanStep[] }
-  | PresentedCompaction
+  | PresentedCompaction | PresentedChildCompletion | PresentedChildAssignment
   | { readonly kind: 'question'; readonly record: QuestionRecord; readonly open: boolean };
 
 type PresentedEntry =
+  | PresentedChildCompletion | PresentedChildAssignment
   | { readonly kind: 'prompt'; readonly id: number; readonly messageId?: string; readonly text: string }
   | ({ readonly kind: 'promptImage'; readonly id: number; readonly messageId: string | null; readonly text: '' } & Readonly<ImagePresentation>)
   | { readonly kind: 'turn'; readonly id: number; readonly parts: readonly PresentedPart[] }
@@ -206,9 +223,13 @@ export interface ContentVersions {
 }
 
 interface ContentSnapshot {
+  readonly background?: BackgroundWorkSummary | null;
+  readonly children?: readonly { readonly id: string; readonly parentId: string; readonly label: string;
+    readonly held?: { readonly entryId: number; readonly status: 'running' | 'requiresAction' };
+    readonly descendants?: { readonly running: number; readonly requiresAction: number };
+    readonly branchStop?: { readonly cancellable: number; readonly active: number };
+    readonly toolCallCount?: number }[];
   readonly versions?: ContentVersions;
-  readonly queue: readonly { readonly id: number; readonly text: string; readonly draft: string | null; readonly revision?: number }[];
-  readonly composer: { readonly text: string; readonly revision: number };
   readonly target: PresentationTarget;
   /** Changes when image consent and pending reads are invalidated, not on every snapshot. */
   readonly markdownImageEpoch?: number;
@@ -220,13 +241,33 @@ interface ContentSnapshot {
   readonly terminals: readonly { readonly terminalId: string; readonly text: string; readonly truncated: boolean; readonly exitStatus: ExitStatus | null }[];
 }
 
+interface SelectedSnapshot extends ContentSnapshot {
+  readonly readingRequest?: never;
+  readonly queue: readonly { readonly id: number; readonly text: string; readonly draft: string | null; readonly revision?: number }[];
+  readonly composer: { readonly text: string; readonly revision: number };
+}
+
+interface InspectionSnapshot extends ContentSnapshot {
+  readonly readingRequest: number;
+  readonly queue?: never;
+  readonly composer?: never;
+}
+
+interface BackgroundWorkSummary {
+  readonly terminals: number;
+  readonly toolCalls: number;
+  readonly childSessions: number;
+  readonly other: number;
+  readonly items: readonly { readonly kind: 'terminal' | 'tool_call' | 'subagent'; readonly id: string; readonly label: string; readonly cancellable: boolean; readonly ended: boolean }[];
+}
+
 export type ExtensionToWebviewMessage =
   | { type: 'viewSnapshot'; state: { activeSessionId: string | null; session: SessionSnapshot | null };
-    tabs: SessionTabsSnapshot; running: boolean; loading: boolean; questions: Question[]; content: ContentSnapshot | null }
-  | ({ type: 'contentSnapshot' } & ContentSnapshot)
+    tabs: SessionTabsSnapshot; running: boolean; loading: boolean; questions: Question[]; content: SelectedSnapshot | null }
+  | ({ type: 'contentSnapshot' } & (SelectedSnapshot | InspectionSnapshot))
   | { type: 'contentPatch'; target: PresentationTarget; base: number; revision: number; patches: readonly ContentPatch[];
       currentTurn: number | null; nextId: number; usage: SessionUsage | null; running?: boolean; composer?: { readonly text: string; readonly revision: number };
-    queue?: ContentSnapshot['queue']; versions?: ContentVersions; baseTarget?: PresentationTarget }
+      queue?: SelectedSnapshot['queue']; children?: ContentSnapshot['children']; background?: BackgroundWorkSummary | null; versions?: ContentVersions; baseTarget?: PresentationTarget }
   | { type: 'contentManifestRequested'; target: PresentationTarget }
   | { type: 'markdownImageContext'; target: PresentationTarget; context: number; origin?: string }
   | ({ type: 'markdownImage'; context: number; occurrence: number; status?: 'consent' | 'loading' | 'retry' } & ImagePresentation)
@@ -251,6 +292,7 @@ export type ExtensionToWebviewMessage =
   | { type: 'loadSessionEnd'; ok: boolean };
 
 export type WebviewToExtensionMessage =
+  | { type: 'readTranscript'; target: PresentationTarget; sessionId: string | null; request: number }
   | { type: 'queueChanged'; target: PresentationTarget; change:
     | { kind: 'cancelled' | 'steer' | 'stop'; id: number }
     | { kind: 'editStarted' | 'editSaved' | 'editDiscarded'; id: number; revision: number }
@@ -271,6 +313,8 @@ export type WebviewToExtensionMessage =
   | { type: 'ready' }
   | { type: 'sendPrompt'; target: PresentationTarget; text: string }
   | { type: 'cancelTurn'; target: PresentationTarget }
+  | { type: 'cancelChildBranch'; target: PresentationTarget; childId: string }
+  | { type: 'cancelBackgroundWork'; target: PresentationTarget; kind: 'terminal' | 'tool_call'; id: string }
   | { type: 'pickerValueChosen'; target: PresentationTarget; pickerId: string; value: string }
   /** The `file`th file across the tool call's diffs in the shown session, as their `diff` contents list them. */
   | { type: 'openFile'; target: PresentationTarget; toolCallId: string; file: number }

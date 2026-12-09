@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test';
 import type { ExtensionToWebviewMessage } from '@/shared/WebviewMessages';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -6,10 +7,12 @@ import {
   chooseAgentAction,
   yourTurnContainerControl,
   chatTranscript,
+  chatTranscriptScroll,
   explorerControl,
   nativeQuestionNotification,
   pendingQuestions,
   promptInput,
+  questionNavigation,
   questionNotification,
   questionRecords,
   questionSurface,
@@ -207,7 +210,7 @@ test.describe('v2 concurrent questions', () => {
     await window.screenshot({ path: testInfo.outputPath('pending-elicitations-with-queued-prompt.png') });
     await questionNotification(window).click();
     const surface = questionSurface(window);
-    await surface.getByRole('button', { name: 'Next elicitation', exact: true }).click();
+    await questionNavigation(window).getByRole('button', { name: 'Next elicitation', exact: true }).click();
     const second = surface.getByRole('form', { name: 'Second settings', exact: true });
     await second.getByLabel('Enabled *', { exact: true }).selectOption('false');
     await second.getByRole('button', { name: 'Submit', exact: true }).click();
@@ -228,6 +231,91 @@ test.describe('v2 concurrent questions', () => {
     await writeFile(join(workspace, 'questions-idle.trigger'), 'idle');
     await expect(chatTranscript(window)).toContainText('Queued prompt received after agent idle.');
     await expect(queuedPrompts(window)).toBeHidden();
+  });
+});
+
+test.describe('docked elicitations', () => {
+  test.use({ agentVersion: 'v2' });
+  const message: ExtensionToWebviewMessage = { type: 'questions', questions: [{
+    interactionId: 'docked-question', agentName: 'Schema Agent', sessionId: null, message: 'Review these settings.', title: 'Docked settings', description: null, draft: null,
+    fields: [{ name: 'answer', kind: 'text', title: 'Answer', description: null, required: false, choices: null, minimum: null, maximum: null, minLength: null, maxLength: null, minItems: null, maxItems: null, pattern: null, format: null }],
+  }] };
+
+  /** Fills the transcript past its height, Following at the bottom, then shows the question collapsed. */
+  async function transcriptWithQuestion(window: Page, workspace: string) {
+    await yourTurnContainerControl(window).click();
+    await chooseAgentAction(window, 'fake-v2', 'New Session');
+    const prompt = promptInput(window);
+    await prompt.fill(`background-suites ${workspace}`);
+    await prompt.press('Enter');
+    const scroll = chatTranscriptScroll(window);
+    const transcript = chatTranscript(window);
+    const reply = transcript.getByText('Ready to launch suites.', { exact: true });
+    await expect(reply).toBeInViewport();
+    await writeFile(join(workspace, 'suites-start.trigger'), 'start');
+    const lastCall = transcript.getByText('Desktop suite', { exact: true });
+    await expect(lastCall).toBeInViewport();
+    const distance = () => scroll.evaluate((pane) => Math.round(pane.scrollHeight - pane.clientHeight - pane.scrollTop));
+    await expect.poll(distance).toBeLessThanOrEqual(1);
+    await expect(scroll).toHaveAttribute('data-following', 'true');
+    // The prompt keeps focus, so the region arrives collapsed and opens only from its header button.
+    // Passed as JSON: inferring the message type through this helper's return type exceeds the compiler's depth limit.
+    await prompt.evaluate((input, json) => input.ownerDocument.defaultView?.dispatchEvent(new MessageEvent('message', { data: JSON.parse(json) as unknown })), JSON.stringify(message));
+    await expect(questionNotification(window)).toHaveAttribute('aria-expanded', 'false');
+    return { scroll, transcript, reply, lastCall, distance };
+  }
+
+  test('the open region sits below the transcript, which still scrolls and selects text', async ({ window, workspace }, testInfo) => {
+    const { scroll, reply } = await transcriptWithQuestion(window, workspace);
+    await questionNotification(window).click();
+    await expect(questionSurface(window)).toBeVisible();
+    const pane = await scroll.boundingBox();
+    const header = await questionNotification(window).boundingBox();
+    if (!pane || !header) { throw new Error('Transcript and question region must have layout boxes'); }
+    expect(header.y).toBeGreaterThanOrEqual(pane.y + pane.height);
+    await window.screenshot({ path: testInfo.outputPath('docked-region-below-transcript.png') });
+    const top = await scroll.evaluate((element) => element.scrollTop);
+    expect(top).toBeGreaterThan(0);
+    await scroll.hover();
+    await window.mouse.wheel(0, -300);
+    await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBeLessThan(top);
+    await reply.click({ clickCount: 3 });
+    await expect.poll(() => scroll.evaluate((element) => element.ownerDocument.getSelection()?.toString() ?? '')).toContain('Ready to launch');
+    await expect(questionSurface(window)).toBeVisible();
+  });
+
+  test('opening the region keeps the newest text in view while Following', async ({ window, workspace }) => {
+    const { scroll, lastCall, distance } = await transcriptWithQuestion(window, workspace);
+    await questionNotification(window).click();
+    await expect(questionSurface(window)).toBeVisible();
+    await expect(scroll).toHaveAttribute('data-following', 'true');
+    // Read once, not polled: the resize is corrected before paint, so the spring must not be needed to get back.
+    expect(await distance()).toBeLessThanOrEqual(1);
+    await expect(lastCall).toBeInViewport();
+  });
+
+  test('opening the region keeps the text in view still while Reading', async ({ window, workspace }) => {
+    const { scroll, transcript } = await transcriptWithQuestion(window, workspace);
+    await scroll.hover();
+    await window.mouse.wheel(0, -200);
+    await expect(scroll).toHaveAttribute('data-following', 'false');
+    const readText = await scroll.evaluate((pane) => {
+      const leaves = [...pane.querySelectorAll('#messages *')].filter((element) => element.childElementCount === 0 && element.textContent.trim());
+      const view = pane.getBoundingClientRect();
+      const unique = leaves.find((element) => {
+        const { top } = element.getBoundingClientRect();
+        return top >= view.top && top < view.bottom && leaves.filter((other) => other.textContent === element.textContent).length === 1;
+      });
+      if (!unique) { throw new Error('No unique text in view'); }
+      return unique.textContent;
+    });
+    const reference = transcript.getByText(readText, { exact: true });
+    const readingPosition = (await reference.boundingBox())?.y;
+    expect(readingPosition).toBeDefined();
+    await questionNotification(window).click();
+    await expect(questionSurface(window)).toBeVisible();
+    expect((await reference.boundingBox())?.y).toBe(readingPosition);
+    await expect(scroll).toHaveAttribute('data-following', 'false');
   });
 });
 
@@ -254,7 +342,7 @@ test('a question preserves prompt composition and local Escape restores its sele
   const surface = questionSurface(window);
   await expect(surface).toBeVisible();
   await expect(surface.getByRole('heading', { name: 'Settings' })).toBeFocused();
-  await expect(surface.getByRole('navigation')).toHaveCount(0);
+  await expect(questionNavigation(window)).toHaveCount(0);
   await surface.getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(surface.getByText('Submit without answers?', { exact: true })).toBeVisible();
   await expect(surface.getByRole('button', { name: 'Keep editing', exact: true })).toBeFocused();
@@ -310,12 +398,12 @@ test('long questions scroll internally and appending a request preserves the act
     ...first, interactionId: 'second-question', title: 'Second settings', fields: first.fields.slice(0, 1).map((field) => ({ ...field, name: 'second', title: 'Second answer' })),
   }] };
   await lastField.evaluate((input, message) => input.ownerDocument.defaultView?.dispatchEvent(new MessageEvent('message', { data: message })), appended);
-  await expect(surface.getByRole('button', { name: 'Next elicitation', exact: true })).toBeVisible();
+  const next = questionNavigation(window).getByRole('button', { name: 'Next elicitation', exact: true });
+  await expect(next).toBeVisible();
   await expect(lastField).toBeFocused();
   await expect(lastField).toHaveValue('keep this draft');
   expect(await scrolling.evaluate((element) => element.scrollTop)).toBe(scrollTop);
   expect(await chatTranscript(window).evaluate((element) => element.scrollTop)).toBe(transcriptScroll);
-  const next = surface.getByRole('button', { name: 'Next elicitation', exact: true });
   await expect(surface.getByRole('status', { name: 'Elicitation position' })).toHaveCount(0);
   await expect(next).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
   await next.hover();
@@ -325,14 +413,14 @@ test('long questions scroll internally and appending a request preserves the act
   await expect(next).toBeFocused();
   await expect(surface.getByRole('heading', { name: 'Second settings', exact: true })).toBeInViewport();
   await window.screenshot({ path: testInfo.outputPath('long-elicitation-arrow-navigation.png') });
-  const previous = surface.getByRole('button', { name: 'Previous elicitation', exact: true });
+  const previous = questionNavigation(window).getByRole('button', { name: 'Previous elicitation', exact: true });
   await previous.click();
   await expect(previous).toBeFocused();
   await expect(surface.getByRole('heading', { name: 'Long settings', exact: true })).toBeInViewport();
   await expect(lastField).toHaveValue('keep this draft');
 });
 
-test('questions and session usage share one expansion space without losing question drafts', async ({ window }, testInfo) => {
+test('session usage opens over open questions without collapsing them or losing drafts', async ({ window }, testInfo) => {
   await yourTurnContainerControl(window).click();
   await chooseAgentAction(window, 'fake-v1', 'New Session');
   const prompt = promptInput(window);
@@ -353,17 +441,15 @@ test('questions and session usage share one expansion space without losing quest
   await surface.getByLabel('Answer', { exact: true }).fill('draft survives usage');
   await usage.click();
   await expect(details).toBeVisible();
-  await expect(surface).toBeHidden();
-  await expect(questionNotification(window)).toHaveAttribute('aria-expanded', 'false');
-  // Activate without moving focus first, so usage's blur dismissal cannot mask broken expansion ownership.
-  await questionNotification(window).evaluate((button: HTMLButtonElement) => button.click());
   await expect(surface).toBeVisible();
+  await expect(questionNotification(window)).toHaveAttribute('aria-expanded', 'true');
+  await window.screenshot({ path: testInfo.outputPath('usage-over-open-questions.png') });
+  await window.keyboard.press('Escape');
   await expect(details).toBeHidden();
-  await expect(usage).toHaveAttribute('aria-expanded', 'false');
-  await expect(surface.getByRole('heading', { name: 'Shared space', exact: true })).toBeFocused();
+  await expect(surface).toBeVisible();
+  await expect(surface.getByLabel('Answer', { exact: true })).toBeFocused();
   await expect(surface.getByLabel('Answer', { exact: true })).toHaveValue('draft survives usage');
-  await window.screenshot({ path: testInfo.outputPath('questions-replace-expanded-usage.png') });
-  await surface.getByRole('button', { name: 'Collapse elicitations', exact: true }).click();
+  await questionNotification(window).click();
   await expect(surface).toBeHidden();
   await questionNotification(window).click();
   await expect(surface.getByLabel('Answer', { exact: true })).toHaveValue('draft survives usage');

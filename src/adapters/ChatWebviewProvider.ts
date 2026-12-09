@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import type { ChatViewEnvironment } from '@/core/ChatViewController';
 import type { ExtensionToWebviewMessage, WebviewToExtensionMessage } from '@/shared/WebviewMessages';
@@ -95,18 +96,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider, ChatView
   private getHtmlContent(webview: vscode.Webview): string {
     return renderChatHtml({
       cspSource: webview.cspSource,
-      nonce: getNonce(),
-      styleUri: webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', 'chat.css')).toString(),
-      scriptUri: webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', 'chat.js')).toString(),
+      nonce: randomUUID(),
+      // esbuild emits the stylesheets that bundled packages import; Tailwind builds the extension's own.
+      styleUris: ['bundle.css', 'chat.css'].map((file) => webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', file)).toString()),
+      scriptUri: webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', 'bundle.js')).toString(),
     });
   }
-}
-
-function getNonce(): string {
-  let text = '';
-  const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  for (let i = 0; i < 32; i++) {
-    text += possible.charAt(Math.floor(Math.random() * possible.length));
-  }
-  return text;
 }

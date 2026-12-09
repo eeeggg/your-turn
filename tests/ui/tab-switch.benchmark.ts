@@ -26,7 +26,7 @@ async function benchmark(window: Page, id: string, size: 'long' | 'reallyLong', 
   const editor = JSON.parse(await readFile(join(results, 'ui-editor.json'), 'utf8')) as { version: string; commit: string };
   const dist = join(results, 'ui-extension', 'dist');
   const build = createHash('sha256');
-  for (const file of ['extension.js', 'webview/chat.js', 'webview/chat.css', 'test/fixtures/fakeAgent-v1.js']) {
+  for (const file of ['extension.js', 'webview/bundle.js', 'webview/bundle.css', 'webview/chat.css', 'test/fixtures/fakeAgent-v1.js']) {
     build.update(await readFile(join(dist, file)));
   }
 

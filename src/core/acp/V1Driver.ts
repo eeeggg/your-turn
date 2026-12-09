@@ -11,6 +11,7 @@ import { logDebug, logInfo, logTrace } from '@/core/Log';
 import type {
   AcpDriver,
   AgentDescription,
+  ChildActivity,
   ConfigCategory,
   ConfigOption,
   ConfigValue,
@@ -42,7 +43,7 @@ export function v1InitializeRequest(clientVersion: string): Acp.InitializeReques
     clientInfo: { name: 'vscode-your-turn', version: clientVersion },
     // Agents read and write files and run commands themselves; ACP v2 drops these client capabilities. Boolean config
     // options, which every v2 client supports, a v1 client must offer.
-    clientCapabilities: { elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } } },
+    clientCapabilities: { elicitation: { form: {}, url: {} }, session: { compaction: {}, configOptions: { boolean: {} } }, subagents: {} },
   };
 }
 
@@ -149,9 +150,10 @@ export class V1Driver implements AcpDriver {
     return { stopReason: response.stopReason };
   }
 
-  async cancel(sessionId: string): Promise<void> {
+  async cancel(sessionId: string, target?: 'child'): Promise<void> {
     await this.connection.agent.notify(methods.agent.session.cancel, { sessionId });
-    this.permissions.cancelSession(sessionId);
+    // The notification does not settle a child's pending permission requests.
+    if (target !== 'child') { this.permissions.cancelSession(sessionId); }
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
@@ -352,8 +354,35 @@ function sessionUpdate(update: Acp.SessionUpdate): SessionUpdate | null {
         ...(update.title !== undefined ? { title: update.title } : {}),
         ...(update.updatedAt !== undefined ? { updatedAt: update.updatedAt } : {}),
       };
+    case 'subagent_update':
+      return { kind: 'childSession', childId: update.sessionId, ...(update.title === undefined ? {} : { title: update.title }),
+        ...(update.capabilities === undefined ? {} : { cancellable: update.capabilities?.cancel != null }),
+        ...(update.state === undefined ? {} : { activity: update.state === null ? null : childActivity(update.state) }) };
+    case 'session_message':
+      return { kind: 'sessionMessage', messageId: update.messageId,
+        ...(update.senderSessionId === undefined ? {} : { senderId: update.senderSessionId }),
+        ...(update.recipientSessionId === undefined ? {} : { recipientId: update.recipientSessionId }),
+        ...(update.content === undefined ? {} : { text: messageText(update.content) }) };
+    case 'session_message_chunk': {
+      const text = textForUser(update.content);
+      return text === null ? null : { kind: 'sessionMessageChunk', messageId: update.messageId, text };
+    }
     default:
       return null;
+  }
+}
+
+/** A whole message's text; null content clears it. */
+function messageText(content: Acp.ContentBlock[] | null): string {
+  return (content ?? []).flatMap((block) => textForUser(block) ?? []).join('');
+}
+
+function childActivity(state: Acp.StateUpdate): ChildActivity {
+  switch (state.state) {
+    case 'idle': return { state: 'idle', stopReason: typeof state.stopReason === 'string' ? state.stopReason : null };
+    case 'running': return { state: 'running' };
+    case 'requires_action': return { state: 'requiresAction' };
+    default: return { state: 'unknown' };
   }
 }
 

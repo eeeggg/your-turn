@@ -1,21 +1,38 @@
-import { useEffect, useState, type ComponentProps } from 'react';
-import Copy from 'lucide-react/icons/copy';
-import Check from 'lucide-react/icons/check';
+import { cjk } from '@streamdown/cjk';
+import { math } from '@streamdown/math';
+import { mermaid } from '@streamdown/mermaid';
+import {
+  createContext,
+  use,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+  type ReactNode
+} from 'react';
+import { createPortal } from 'react-dom';
 import {
   defaultComponents,
   defaultRemarkPlugins,
   Streamdown,
   type Components,
-  type ExtraProps
+  type ExtraProps,
+  type MermaidOptions
 } from 'streamdown';
-import { useDispatch, useSelector } from '@/webview/views/StoreContext';
+import { ChildTranscriptContext, useDispatch, useSelector } from '@/webview/views/StoreContext';
+import { CopiedIcon, useCopy } from '@/webview/views/elements/Copy';
+import '@/webview/views/katex.scss';
 
-export const copyFeedbackDuration = 2000;
 const DefaultLink = defaultComponents.a;
 
 // Its modal opens links with `window.open`, which a webview ignores; a plain link's click goes to VS Code, which opens it.
 const linkSafety = { enabled: false };
 const components: Components = { a: Link, img: MarkdownImage };
+// Its type allows an explicit `undefined`, which Streamdown's type rejects; KaTeX's stylesheet is imported above instead.
+const { getStyles: _, ...mathPlugin } = math;
+const plugins = { cjk, math: mathPlugin, mermaid };
+const defaultAppearance = { plugins, options: {} as MermaidOptions };
+const MermaidAppearanceContext = createContext(defaultAppearance);
 const remarkPlugins = [...Object.values(defaultRemarkPlugins), transcriptResources];
 // A transport through Markdown's URL sanitization, never a browser image source.
 const imageSourcePrefix = 'https://markdown-image.invalid/';
@@ -70,10 +87,39 @@ function transcriptResources() {
   };
 }
 
+let mermaidAppearance = defaultAppearance;
+
+function readMermaidAppearance() {
+  const { classList } = document.body;
+  const theme = classList.contains('vscode-dark') || (classList.contains('vscode-high-contrast')
+    && !classList.contains('vscode-high-contrast-light')) ? 'dark' : 'default';
+  const { fontFamily, fontSize } = getComputedStyle(document.body);
+  const previous = mermaidAppearance.options.config;
+  if (previous?.theme !== theme || previous.fontFamily !== fontFamily || previous.themeVariables?.['fontSize'] !== fontSize) {
+    // Streamdown compares plugin identity, but not the Mermaid options, when memoizing Markdown.
+    mermaidAppearance = { plugins: { ...plugins }, options: { config: { theme, fontFamily, themeVariables: { fontSize } } } };
+  }
+  return mermaidAppearance;
+}
+
+function observeMermaidAppearance(changed: () => void): () => void {
+  const observer = new MutationObserver(changed);
+  observer.observe(document.body, { attributeFilter: ['class'] });
+  observer.observe(document.documentElement, { attributeFilter: ['style'] });
+  return () => observer.disconnect();
+}
+
+export function MermaidAppearance({ children }: { children: ReactNode }) {
+  const appearance = useSyncExternalStore(observeMermaidAppearance, readMermaidAppearance);
+  return <MermaidAppearanceContext value={appearance}>{children}</MermaidAppearanceContext>;
+}
+
 /** An agent message's markdown, rendered again as it streams. */
 export function Markdown({ text, streaming }: { text: string; streaming: boolean }) {
+  const { plugins, options } = use(MermaidAppearanceContext);
   return (
-    <Streamdown isAnimating={streaming} linkSafety={linkSafety} components={components} remarkPlugins={remarkPlugins}>
+    <Streamdown isAnimating={streaming} linkSafety={linkSafety} components={components} remarkPlugins={remarkPlugins}
+      plugins={plugins} mermaid={options}>
       {text}
     </Streamdown>
   );
@@ -82,6 +128,7 @@ export function Markdown({ text, streaming }: { text: string; streaming: boolean
 let nextOccurrence = 1;
 
 function MarkdownImage({ alt, src }: ComponentProps<'img'> & ExtraProps) {
+  const child = use(ChildTranscriptContext);
   const owner = useSelector((state) => {
     const target = state.transcript.projection?.target;
     return JSON.stringify([target?.configuredName, target?.sessionId, target?.generation, state.transcript.markdownImageEpoch]);
@@ -93,7 +140,7 @@ function MarkdownImage({ alt, src }: ComponentProps<'img'> & ExtraProps) {
       source = decoded;
     } catch { /* An agent can supply malformed URLs in raw HTML. */ }
   }
-  return source ? <ValidatedImage key={owner} source={source} alt={alt ?? ''} />
+  return source && !child ? <ValidatedImage key={owner} source={source} alt={alt ?? ''} />
     : <span>{alt ? `${alt} — image not displayed` : 'Image not displayed'}</span>;
 }
 
@@ -104,10 +151,12 @@ function ValidatedImage({ source, alt }: { source: string; alt: string }) {
   const { occurrence, failed } = image;
   const presentation = useSelector((state) => state.transcript.markdownImages.get(occurrence)?.presentation);
   const origin = useSelector((state) => state.transcript.markdownOrigin);
+
   useEffect(() => {
     dispatch({ type: 'markdownImageMounted', occurrence, source });
     return () => dispatch({ type: 'markdownImageUnmounted', occurrence });
   }, [dispatch, occurrence, source]);
+
   return presentation?.src && !failed
     ? <img src={presentation.src} alt={alt} className="h-auto w-auto max-h-96 max-w-full object-contain" onError={() => setImage({ ...image, failed: true })} />
     : <span>
@@ -124,6 +173,7 @@ function ValidatedImage({ source, alt }: { source: string; alt: string }) {
 }
 
 function Link(props: ComponentProps<'a'> & ExtraProps) {
+  const child = use(ChildTranscriptContext);
   const { href, className } = props;
   const dispatch = useDispatch();
   const target = useSelector((state) => state.transcript.projection?.target);
@@ -131,7 +181,7 @@ function Link(props: ComponentProps<'a'> & ExtraProps) {
     let destination: string;
     try { destination = decodeURIComponent(href.slice(fileLinkPrefix.length)); }
     catch { return <span>{props.children}</span>; }
-    return target && isFileLinkCandidate(destination)
+    return !child && target && isFileLinkCandidate(destination)
       ? <button type="button" role="link" title={props.title ?? destination} className={`cursor-pointer rounded-sm text-link underline focus-visible:outline-1 focus-visible:outline-ring ${className ?? ''}`}
           onClick={() => dispatch({ type: 'transcriptFileClicked', target, destination })}>{props.children}</button>
       : <span>{props.children}</span>;
@@ -150,28 +200,20 @@ function copyable(href: string): boolean {
 }
 
 function CopyLinkButton({ href }: { href: string }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) {
-      return;
-    }
-    const timer = setTimeout(() => setCopied(false), copyFeedbackDuration);
-    return () => clearTimeout(timer);
-  }, [copied]);
-
+  const { copied, announcement, copy } = useCopy();
   return (
-    <button
-      type="button"
-      aria-label="Copy link"
-      title="Copy link"
-      className="ml-0.5 inline-flex cursor-pointer rounded-sm align-middle text-muted-foreground hover:text-foreground focus-visible:outline-1 focus-visible:outline-ring"
-      onClick={() => void navigator.clipboard.writeText(href).then(() => setCopied(true))}
-    >
-      {copied ? (
-        <Check size={12} aria-hidden="true" />
-      ) : (
-        <Copy size={12} aria-hidden="true" />
-      )}
-    </button>
+    <>
+      <button
+        type="button"
+        aria-label="Copy link"
+        title="Copy link"
+        className="ml-0.5 inline-flex cursor-pointer rounded-sm align-middle text-muted-foreground hover:text-foreground focus-visible:outline-1 focus-visible:outline-ring"
+        onClick={() => void copy(href, 'Copied link', 'Could not copy link')}
+      >
+        <CopiedIcon copied={copied} size={12} />
+      </button>
+      {/* Outside the message, whose text Copy message reads. */}
+      {createPortal(<span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</span>, document.body)}
+    </>
   );
 }

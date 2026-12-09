@@ -485,6 +485,14 @@ agent({ name: 'fake-agent' })
       await images(client, params.sessionId);
       return { stopReason: 'end_turn' };
     }
+    if (text === 'mermaid') {
+      await client.notify(methods.client.session.update, {
+        sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: {
+          type: 'text', text: '```mermaid\nflowchart LR\n  A[Start] --> B[Finish]\n```',
+        } },
+      });
+      return { stopReason: 'end_turn' };
+    }
     if (text === 'url-elicitation') {
       const response = await client.request(methods.client.elicitation.create, {
         mode: 'url', sessionId: params.sessionId, elicitationId: 'desktop-url',

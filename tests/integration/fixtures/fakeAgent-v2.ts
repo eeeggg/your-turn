@@ -399,6 +399,63 @@ async function autonomousWork(client: AgentContext, sessionId: string, directory
   await say(client, sessionId, 'Autonomous foreground running.');
 }
 
+async function backgroundSuites(client: AgentContext, sessionId: string, directory: string): Promise<void> {
+  const ids = ['Unit suite', 'Webview suite', 'Integration suite', 'Desktop suite'];
+  const [launch, detach, reply, ...triggers] = ['suites-start.trigger', 'suites-detach.trigger', 'suites-reply.trigger', ...ids.map((_, index) => `suite-${index}.trigger`)].map((file) => new Promise<void>((resolve) => {
+    const watcher = watch(directory, (_event, name) => {
+      if (name === file) { watcher.close(); resolve(); }
+    });
+  }));
+  const update = (update: SessionUpdate) => client.notify(methods.client.session.update, { sessionId, update });
+  const background = (start: number) => ids.slice(start).map((id) => ({ type: 'terminal' as const, terminalId: id }));
+  await reportState(client, sessionId, { state: 'running', background: [] });
+  await say(client, sessionId, `${Array.from({ length: 48 }, (_, index) => `Suite setup line ${index + 1}`).join('\n\n')}\n\nReady to launch suites.`);
+  await launch;
+  for (const id of ids) {
+    await update({ sessionUpdate: 'terminal_update', terminalId: id, command: id });
+    await update({ sessionUpdate: 'tool_call_update', toolCallId: id, title: id, kind: 'execute', status: 'pending',
+      content: [{ type: 'terminal', terminalId: id }] });
+  }
+  await detach;
+  const items = background(0);
+  for (const [index, id] of ids.entries()) {
+    await update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed' });
+    await reportState(client, sessionId, { state: 'running', background: items.slice(0, index + 1) });
+    await update({ sessionUpdate: 'terminal_output_chunk', terminalId: id, data: Buffer.from(`${id}: running\n`.repeat(38)).toString('base64') });
+  }
+  await reply;
+  await say(client, sessionId, 'All four test suites are running in the background now.');
+  await reportState(client, sessionId, { state: 'idle', stopReason: 'end_turn', background: items });
+  for (const [index, id] of ids.entries()) {
+    await triggers[index];
+    await update({ sessionUpdate: 'terminal_update', terminalId: id, exitStatus: { exitCode: 0 } });
+    await reportState(client, sessionId, { state: 'running', background: background(index + 1) });
+    await say(client, sessionId, `${id} passed.`);
+    await reportState(client, sessionId, { state: 'idle', stopReason: 'end_turn', background: background(index + 1) });
+  }
+}
+
+/** A running command whose output grows by forty lines each time the test writes the next `output-N.trigger`. */
+async function streamOutput(client: AgentContext, sessionId: string, directory: string): Promise<void> {
+  const triggers = ['output-1.trigger', 'output-2.trigger'].map((file) => new Promise<void>((resolve) => {
+    const watcher = watch(directory, (_event, name) => {
+      if (name === file) { watcher.close(); resolve(); }
+    });
+  }));
+  const update = (update: SessionUpdate) => client.notify(methods.client.session.update, { sessionId, update });
+  const lines = (part: number) => Array.from({ length: 40 }, (_, index) => `Output line ${part * 40 + index + 1}\n`).join('');
+  await reportState(client, sessionId, { state: 'running' });
+  await say(client, sessionId, `${Array.from({ length: 30 }, (_, index) => `Command setup line ${index + 1}`).join('\n\n')}\n\nStarting the command.`);
+  await update({ sessionUpdate: 'terminal_update', terminalId: 'stream', command: 'Stream output' });
+  await update({ sessionUpdate: 'tool_call_update', toolCallId: 'stream', title: 'Stream output', kind: 'execute', status: 'running',
+    content: [{ type: 'terminal', terminalId: 'stream' }] });
+  await update({ sessionUpdate: 'terminal_output_chunk', terminalId: 'stream', data: Buffer.from(lines(0)).toString('base64') });
+  for (const [index, trigger] of triggers.entries()) {
+    await trigger;
+    await update({ sessionUpdate: 'terminal_output_chunk', terminalId: 'stream', data: Buffer.from(lines(index + 1)).toString('base64') });
+  }
+}
+
 async function withdrawnQuestions(client: AgentContext, sessionId: string, directory: string): Promise<void> {
   const controller = new AbortController();
   const trigger = new Promise<void>((resolve) => {
@@ -509,7 +566,39 @@ agent({ name: 'fake-agent' })
   })
   .onRequest(methods.agent.session.prompt, ({ params, client }) => {
     const text = promptText(params.prompt);
-    if (text === 'images') {
+    if (text === 'inspect child') {
+      void (async () => {
+        const childId = randomUUID();
+        await reportState(client, params.sessionId, { state: 'running' });
+        await client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'subagent_update', sessionId: childId, title: 'Review fixtures', state: { state: 'running' } },
+        });
+        await say(client, childId, 'Child transcript detail.');
+        await say(client, params.sessionId, `${'Parent reading material.\n\n'.repeat(100)}Parent transcript ends here.`);
+        await reportState(client, params.sessionId, { state: 'idle', stopReason: 'end_turn' });
+        await reportState(client, childId, { state: 'idle', stopReason: 'cancelled' });
+      })();
+    } else if (text === 'compare delegation chevrons') {
+      void (async () => {
+        const announced = randomUUID();
+        const assigned = randomUUID();
+        await reportState(client, params.sessionId, { state: 'running' });
+        await client.notify(methods.client.session.update, { sessionId: params.sessionId,
+          update: { sessionUpdate: 'tool_call_update', toolCallId: 'read', title: 'Read fixtures', status: 'completed' } });
+        for (const [sessionId, title] of [[announced, 'Inspect logs'], [assigned, 'Inspect fixtures']] as const) {
+          await client.notify(methods.client.session.update, { sessionId: params.sessionId,
+            update: { sessionUpdate: 'subagent_update', sessionId, title } });
+        }
+        await client.notify(methods.client.session.update, { sessionId: params.sessionId,
+          update: { sessionUpdate: 'session_message', messageId: 'assignment', senderSessionId: params.sessionId,
+            recipientSessionId: assigned, content: [{ type: 'text', text: 'Read the fixtures.' }] } });
+        await reportState(client, announced, { state: 'running' });
+        await reportState(client, announced, { state: 'idle', stopReason: 'end_turn' });
+        await reportState(client, assigned, { state: 'running' });
+        await reportState(client, params.sessionId, { state: 'idle', stopReason: 'end_turn' });
+      })();
+    } else if (text === 'images') {
       void (async () => {
         await reportState(client, params.sessionId, { state: 'running' });
         await images(client, params.sessionId);
@@ -517,6 +606,10 @@ agent({ name: 'fake-agent' })
       })();
     } else if (text === 'steer-check' && autonomousSessions.has(params.sessionId)) {
       void say(client, params.sessionId, 'Steering received without cancellation.');
+    } else if (text.startsWith('background-suites ')) {
+      void backgroundSuites(client, params.sessionId, text.slice('background-suites '.length));
+    } else if (text.startsWith('stream-output ')) {
+      void streamOutput(client, params.sessionId, text.slice('stream-output '.length));
     } else if (text.startsWith('autonomous ')) {
       void autonomousWork(client, params.sessionId, text.slice('autonomous '.length));
     } else if (text === 'url-elicitation') {

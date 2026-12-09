@@ -1,4 +1,5 @@
 import type {
+  ExtensionToWebviewMessage,
   ContentVersions,
   DiffFile,
   ExitStatus,
@@ -43,7 +44,10 @@ export interface Turn {
   readonly parts: readonly TurnPart[];
 }
 
-export type TurnPart = AgentMessage | AgentImage | Thought | ToolCallGroup | Plan | Compaction | SettledQuestion;
+export type ChildCompletion = Extract<Extract<ExtensionToWebviewMessage, { type: 'contentSnapshot' }>['entries'][number], { kind: 'childCompletion' }>;
+type ChildAssignment = Extract<Extract<ExtensionToWebviewMessage, { type: 'contentSnapshot' }>['entries'][number], { kind: 'childAssignment' }>;
+
+export type TurnPart = AgentMessage | AgentImage | Thought | ToolCallGroup | Plan | Compaction | SettledQuestion | ChildCompletion | ChildAssignment;
 
 interface AgentImage extends Readonly<ImagePresentation> {
   readonly kind: 'image';
@@ -128,7 +132,7 @@ interface TranscriptError {
   readonly text: string;
 }
 
-export type TranscriptEntry = Prompt | PromptImage | Turn | TranscriptError | ((Compaction | SettledQuestion) & { readonly id: EntryId });
+export type TranscriptEntry = Prompt | PromptImage | Turn | TranscriptError | ChildCompletion | ChildAssignment | ((Compaction | SettledQuestion) & { readonly id: EntryId });
 
 /** An agent's terminal as last reported; its command runs while `exitStatus` is null. */
 interface Terminal {
@@ -181,7 +185,7 @@ export type TranscriptAction =
   | { type: 'thoughtToggled'; turnId: EntryId; part: PartIndex; open: boolean }
   | { type: 'compactionToggled'; compactionId: string; open: boolean }
   | { type: 'toolCallToggled'; turnId: EntryId; toolCallId: string; open: boolean }
-  | { type: 'toolCallsToggled'; turnId: EntryId; part: PartIndex }
+  | { type: 'toolCallsToggled'; turnId: EntryId; part: PartIndex; collapsed?: boolean }
   /** A diff's file link, the `file`th file across the tool call's diffs. */
   | { type: 'diffFileClicked'; toolCallId: string; file: number }
   | { type: 'sendNowChosen'; id: EntryId }
@@ -292,7 +296,7 @@ export type ShownBlock =
   };
 
 /** Where a tool call's content is shown: the session's terminals, and whether the session ended. */
-export interface ContentContext {
+interface ContentContext {
   readonly terminals: ReadonlyMap<string, Terminal>;
   readonly sessionEnded: boolean;
 }
@@ -469,12 +473,15 @@ export function updateTranscript(
           withToolCall(turn, action.toolCallId, (call) => (call.open === action.open ? call : { ...call, open: action.open })),
         ),
       );
-    case 'toolCallsToggled':
-      return stateOnly(
-        withTurn(transcript, action.turnId, (turn) =>
-          withPart(turn, action.part, (part) => (part.kind === 'toolCalls' ? { ...part, collapsed: !part.collapsed } : part)),
-        ),
-      );
+    case 'toolCallsToggled': {
+      const turn = transcript.entries.find((entry) => entry.id === action.turnId);
+      const part = turn?.kind === 'turn' ? turn.parts[action.part] : undefined;
+      if (part?.kind !== 'toolCalls') { return stateOnly(transcript); }
+      const collapsed = action.collapsed ?? !part.collapsed;
+      const next = withTurn(transcript, action.turnId, (turn) => withPart(turn, action.part, () => ({ ...part, collapsed })));
+      return stateOnly(transcript.projection ? { ...next, toolGroupOverrides: new Map(next.toolGroupOverrides)
+        .set(`${action.turnId}:${part.toolCalls[0]?.toolCallId ?? ''}`, collapsed) } : next);
+    }
     case 'diffFileClicked':
       return { state: transcript, outgoing: transcript.projection
         ? [{ type: 'openFile', target: transcript.projection.target, toolCallId: action.toolCallId, file: action.file }] : [] };
@@ -570,23 +577,28 @@ function endedPart(part: TurnPart, now: number): TurnPart {
 function cleared(transcript: TranscriptState, sessionId: string | null): TranscriptState {
   const empty =
     !transcript.markdownContextRequested && transcript.entries.length === 0 && transcript.terminals.size === 0 && transcript.usage === null && transcript.currentTurn === null && transcript.queued.length === 0;
-  return empty && transcript.sessionId === sessionId
-    ? transcript
-    : {
-      ...transcript,
-      sessionId,
-      markdownContext: null,
-      markdownContextRequested: false,
-      markdownOrigin: null,
-      markdownImages: new Map(),
-      sessionEnded: false,
-      entries: [],
-      terminals: new Map(),
-      usage: null,
-      currentTurn: null,
-      queued: [],
-      followRequests: transcript.followRequests + 1,
-    };
+  const { thoughtOverrides, toolGroupOverrides } = initialTranscript;
+  if (empty && transcript.sessionId === sessionId) {
+    return transcript.thoughtOverrides.size === 0 && transcript.toolGroupOverrides.size === 0
+      ? transcript : { ...transcript, thoughtOverrides, toolGroupOverrides };
+  }
+  return {
+    ...transcript,
+    sessionId,
+    markdownContext: null,
+    markdownContextRequested: false,
+    markdownOrigin: null,
+    markdownImages: new Map(),
+    sessionEnded: false,
+    entries: [],
+    terminals: new Map(),
+    usage: null,
+    currentTurn: null,
+    queued: [],
+    thoughtOverrides,
+    toolGroupOverrides,
+    followRequests: transcript.followRequests + 1,
+  };
 }
 
 function withCurrent(transcript: TranscriptState, currentTurn: EntryId | null): TranscriptState {

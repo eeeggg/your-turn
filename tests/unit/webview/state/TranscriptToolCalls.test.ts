@@ -1,11 +1,7 @@
 import { assert, describe, expect, it } from 'vitest';
 import type { DiffFile, ToolCallContent } from '@/shared/WebviewMessages';
 import type { FixtureAction as Action } from '@tests/ContentProjection';
-import {
-  shownContent,
-  TOOL_CALL_CONTENT_LIMIT,
-  type ContentContext
-} from '@/webview/state/Transcript';
+import { shownContent, TOOL_CALL_CONTENT_LIMIT } from '@/webview/state/Transcript';
 import { chatView, promptEnd, OTHER_TRANSCRIPT_SESSION_ID } from '@tests/unit/webview/state/TranscriptTestSupport';
 
 const texts = (...items: string[]): ToolCallContent[] => items.map((text) => ({ kind: 'text', text }));
@@ -22,7 +18,7 @@ const addedFile = (path: string): DiffFile => ({
 });
 const diff: ToolCallContent = { kind: 'diff', files: [addedFile('a.ts')] };
 /** Content shown in a session with no terminals, still going. */
-const inSession = (): ContentContext => ({ terminals: new Map(), sessionEnded: false });
+const inSession = () => ({ terminals: new Map(), sessionEnded: false });
 
 describe('tool calls', () => {
   it('adds a tool call to the current turn as pending unless the agent says otherwise', () => {

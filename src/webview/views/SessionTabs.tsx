@@ -6,6 +6,7 @@ import X from 'lucide-react/icons/x';
 import type { LucideIcon } from 'lucide-react';
 import { useId, useLayoutEffect, useRef } from 'react';
 import type { SessionTabsSnapshot } from '@/shared/WebviewMessages';
+import { IconButton } from '@/webview/views/elements/IconButton';
 import { useDispatch, useSelector } from '@/webview/views/StoreContext';
 
 type TabStatus = SessionTabsSnapshot['tabs'][number]['status'];
@@ -74,7 +75,7 @@ export function SessionTabs() {
               aria-describedby={description ? descriptionId : undefined}
               onFocus={() => { focusedTab.current = tab.tabId; }}
               title={[label, tab.agentName, tab.cwd, ...tab.additionalDirectories].join('\n')}
-              className={`flex min-w-0 cursor-pointer items-center gap-2 px-3 py-2 text-sm focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-ring ${current ? '' : 'hover:bg-hover'}`}
+              className={`flex min-w-0 cursor-pointer items-center gap-2 px-3 py-2 text-sm focus-visible:-outline-offset-1 focus-visible:outline-1 focus-visible:outline-ring ${current ? '' : 'hover:bg-hover'}`}
               onClick={() => dispatch({ type: 'sessionTabSelected', tabId: tab.tabId })}
               onKeyDown={(event) => {
                 let next: number;
@@ -103,12 +104,12 @@ export function SessionTabs() {
               <span className="truncate">{label}</span>
             </button>
             {description && <span id={descriptionId} hidden>{description}</span>}
-            <button type="button" aria-label={`Close ${label}`} title={`Close ${label}`}
+            <IconButton aria-label={`Close ${label}`} title={`Close ${label}`}
               onFocus={() => { focusedTab.current = tab.tabId; }}
-              className="mr-1 flex size-6 flex-none cursor-pointer items-center justify-center rounded-sm text-base hover:bg-hover focus-visible:outline-2 focus-visible:outline-ring"
+              className="mr-1"
               onClick={() => dispatch({ type: 'sessionTabClosed', tabId: tab.tabId })}>
               <X size={14} aria-hidden="true" />
-            </button>
+            </IconButton>
           </div>;
         })}
       </div>

@@ -8,6 +8,9 @@ import {
   type AcpDriver,
   type AgentDescription,
   type AuthMethod,
+  type ChildActivity,
+  type BackgroundWorkItem,
+  type BackgroundWorkTarget,
   type ConfigCategory,
   type ConfigOption,
   type ConfigValue,
@@ -73,12 +76,16 @@ export class V2Driver implements AcpDriver {
         return v2Elicitation(params, requestId, signal, handlers.elicitations);
       })
       .onNotification(Acp.methods.client.elicitation.complete, ({ params }) => handlers.elicitations?.complete(params.elicitationId))
-      .onRequest(Acp.methods.client.session.requestPermission, async ({ params, signal }) =>
-        permissionResponse(await permissions.requestPermission(permissionRequest(params), signal)))
+      .onRequest(Acp.methods.client.session.requestPermission, async ({ params, signal }) => {
+        const request = permissionRequest(params);
+        const childLabel = updates.childPermissionLabel?.(request.sessionId);
+        return permissionResponse(await permissions.requestPermission(childLabel ? { ...request, childLabel } : request, signal));
+      })
       .onNotification(Acp.methods.client.session.update, ({ params }) => {
         logTrace('Received session update', { type: params.update.sessionUpdate, sessionId: params.sessionId });
         if (Acp.SessionUpdate.isStateUpdate(params.update)) {
           foreground.report(params.sessionId, params.update);
+          const snapshot = backgroundSnapshot(params.update.background);
           if (Acp.StateUpdate.isIdle(params.update) || Acp.StateUpdate.isRunning(params.update) || Acp.StateUpdate.isRequiresAction(params.update)) {
             const outcome = Acp.StateUpdate.isIdle(params.update)
               ? Acp.IdleStateUpdate.isError(params.update) ? 'failed' : params.update.stopReason === 'cancelled' ? 'cancelled' : undefined
@@ -86,8 +93,12 @@ export class V2Driver implements AcpDriver {
             updates.handleUpdate(params.sessionId, {
               kind: 'foreground',
               state: Acp.StateUpdate.isRequiresAction(params.update) ? 'requiresAction' : params.update.state,
+              ...snapshot,
               ...(outcome ? { outcome } : {}),
+              ...(Acp.StateUpdate.isIdle(params.update) && params.update.stopReason ? { stopReason: params.update.stopReason } : {}),
             }, 'v2');
+          } else {
+            updates.handleUpdate(params.sessionId, { kind: 'activityUnknown', ...snapshot }, 'v2');
           }
           return;
         }
@@ -194,9 +205,15 @@ export class V2Driver implements AcpDriver {
     }
   }
 
-  async cancel(sessionId: string): Promise<void> {
+  async cancel(sessionId: string, target?: 'child'): Promise<void> {
     await this.connection.agent.notify(Acp.methods.agent.session.cancel, { sessionId });
-    this.permissions.cancelSession(sessionId);
+    // The notification does not settle a child's pending permission requests.
+    if (target !== 'child') { this.permissions.cancelSession(sessionId); }
+  }
+
+  async cancelBackgroundWork(sessionId: string, { kind, id }: BackgroundWorkTarget): Promise<void> {
+    if (kind === 'terminal') { await this.connection.agent.request(Acp.methods.agent.terminal.cancel, { sessionId, terminalId: id }); }
+    else { await this.connection.agent.request(Acp.methods.agent.toolCall.cancel, { sessionId, toolCallId: id }); }
   }
 
   /** A v2 session reports no modes, so none is ever chosen. */
@@ -339,6 +356,22 @@ class Translator {
   /** The session update for v2's, or null when the interface has no place for it. */
   translate(sessionId: string, update: Acp.SessionUpdate): SessionUpdate | null {
     const updates = Acp.SessionUpdate;
+    if (updates.isSubagentUpdate(update)) {
+      return { kind: 'childSession', childId: update.sessionId, ...(update.title === undefined ? {} : { title: update.title }),
+        ...(update.capabilities === undefined ? {} : { cancellable: update.capabilities?.cancel != null }),
+        ...(update.state === undefined ? {} : { activity: update.state === null ? null : childActivity(update.state), ...backgroundSnapshot(update.state?.background) }) };
+    }
+    if (updates.isReplayComplete(update)) { return { kind: 'replayComplete' }; }
+    if (updates.isSessionMessage(update)) {
+      return { kind: 'sessionMessage', messageId: update.messageId,
+        ...(update.senderSessionId === undefined ? {} : { senderId: update.senderSessionId }),
+        ...(update.recipientSessionId === undefined ? {} : { recipientId: update.recipientSessionId }),
+        ...(update.content === undefined ? {} : { text: messageText(update.content) }) };
+    }
+    if (updates.isSessionMessageChunk(update)) {
+      const text = textForUser(update.content);
+      return text === null ? null : { kind: 'sessionMessageChunk', messageId: update.messageId, text };
+    }
     if (updates.isAgentMessageChunk(update)) {
       const resource = imageResourceForUser(update.content);
       if (resource) { return { kind: 'agentImage', messageId: update.messageId, ...resource }; }
@@ -414,6 +447,7 @@ class Translator {
         ...(update.title ? { title: update.title } : {}),
         ...(update.kind !== undefined ? { toolKind: toolKind(update.kind) } : {}),
         ...(status ? { status } : {}),
+        ...(update.capabilities === undefined ? {} : { cancellable: update.capabilities?.cancel != null }),
         ...(content ? { content } : {}),
       };
     }
@@ -435,6 +469,7 @@ class Translator {
         ...(update.cwd !== undefined ? { cwd: update.cwd } : {}),
         ...(update.output !== undefined ? { output: update.output === null ? null : bytes(update.output.data) } : {}),
         ...(update.exitStatus !== undefined ? { exitStatus: update.exitStatus === null ? null : exitStatus(update.exitStatus) } : {}),
+        ...(update.capabilities === undefined ? {} : { cancellable: update.capabilities?.cancel != null }),
       };
     }
     if (updates.isTerminalOutputChunk(update)) {
@@ -753,6 +788,27 @@ function slashCommand(command: Acp.AvailableCommand): SlashCommand {
   const hint = input && typeof input === 'object' && 'type' in input && input.type === 'text'
     && 'hint' in input && typeof input.hint === 'string' ? input.hint : null;
   return { name: command.name, description: command.description, takesInput: !!command.input, hint: hint || null };
+}
+
+function backgroundSnapshot(reported: unknown): { background?: readonly BackgroundWorkItem[] } {
+  if (!Array.isArray(reported)) { return {}; }
+  return { background: reported.flatMap<BackgroundWorkItem>((item: unknown) => {
+    if (typeof item !== 'object' || item === null || !('type' in item) || typeof item.type !== 'string') { return []; }
+    const { type } = item;
+    if (type === 'terminal' || type === 'tool_call' || type === 'subagent') {
+      const key = type === 'terminal' ? 'terminalId' : type === 'tool_call' ? 'toolCallId' : 'sessionId';
+      const id: unknown = (item as Record<string, unknown>)[key];
+      return typeof id === 'string' ? [{ kind: type, id }] : [];
+    }
+    return [{ kind: 'other' }];
+  }) };
+}
+
+function childActivity(state: Acp.StateUpdate): ChildActivity {
+  if (Acp.StateUpdate.isIdle(state)) { return { state: 'idle', stopReason: state.stopReason ?? null }; }
+  if (Acp.StateUpdate.isRunning(state)) { return { state: 'running' }; }
+  if (Acp.StateUpdate.isRequiresAction(state)) { return { state: 'requiresAction' }; }
+  return { state: 'unknown' };
 }
 
 function permissionRequest(params: Acp.RequestPermissionRequest): PermissionRequest {

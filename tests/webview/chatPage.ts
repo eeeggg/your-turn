@@ -11,10 +11,10 @@ import { ContentProjection, isContentReport, type ContentReport, type FixtureMes
 import { initialState, update } from '@/webview/state/RootState';
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
-const bundlePath = join(repoRoot, 'dist', 'webview', 'chat.js');
+const bundlePath = join(repoRoot, 'dist', 'webview', 'bundle.js');
 const sourceDir = join(repoRoot, 'src', 'webview');
 const nonce = 'test-nonce';
-const scriptUri = 'chat.js';
+const scriptUri = 'bundle.js';
 export const DEFAULT_SESSION_ID = 'ad95961b-770b-4c48-bde9-5869ab4086bd';
 const DEFAULT_TAB_ID = 'tab-primary';
 
@@ -75,7 +75,7 @@ export function loadChatPage(options: { savedState?: unknown; retained?: boolean
   const content = new ContentProjection();
   let projection = initialState;
   const scriptTag = `<script nonce="${nonce}" src="${scriptUri}"></script>`;
-  const html = renderChatHtml({ cspSource: 'test-csp', nonce, styleUri: 'chat.css', scriptUri });
+  const html = renderChatHtml({ cspSource: 'test-csp', nonce, styleUris: ['bundle.css', 'chat.css'], scriptUri });
   if (!html.includes(scriptTag)) {
     throw new Error('renderChatHtml no longer emits the expected script tag');
   }

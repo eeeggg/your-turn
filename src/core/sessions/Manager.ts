@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { SessionStates, type SessionStateView, type QueueChange } from '@/core/sessions/States';
+import { canCancelBackgroundWork, cancellableChildBranch, hasBackgroundWork, SessionStates, type SessionStateView, type QueueChange } from '@/core/sessions/States';
 import { SessionInteractions } from '@/core/sessions/Interactions';
 import type { ShownDiffs } from '@/core/ToolCallDiffs';
 import type { TerminalDisplays, CommandSource } from '@/core/AgentTerminals';
@@ -10,6 +10,7 @@ import {
   type AcpSchema,
   type AgentCapabilities,
   type AuthMethod,
+  type BackgroundWorkTarget,
   type ConfigOption,
   type FileLink,
   type ForegroundState,
@@ -222,9 +223,23 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
       const foreground = this.activity.get(JSON.stringify([registration.agentId, identity.sessionId]))?.foreground;
       if (foreground === 'requiresAction' || pending.permissions.length > 0
         || pending.elicitations.some(({ status }) => status === 'pending')) { return 'needsInput'; }
-      if (this.hasForegroundWork(identity)) { return 'working'; }
+      if (this.hasForegroundWork(identity) || hasBackgroundWork(this.retained.view(identity))) { return 'working'; }
     }
     return this.retained.view(identity)?.turnOutcome ?? 'quiet';
+  }
+
+  /** Background work outlasting the root's turn ends the session's work, even after a cancelled turn. */
+  private settleBackgroundOutcomes(): void {
+    const live = new Set<string>();
+    for (const session of this.sessions.values()) {
+      const key = JSON.stringify([session.agentId, session.sessionId]);
+      live.add(key);
+      const identity = { configuredName: session.agentName, sessionId: session.sessionId };
+      if (hasBackgroundWork(this.retained.view(identity))) { this.backgroundActive.add(key); continue; }
+      if (!this.backgroundActive.delete(key) || this.hasForegroundWork(identity)) { continue; }
+      if (this.retained.view(identity)?.turnOutcome !== 'failed') { this.retained.setTurnOutcome(identity, 'completed'); }
+    }
+    for (const key of this.backgroundActive) { if (!live.has(key)) { this.backgroundActive.delete(key); } }
   }
 
   acknowledgeCompletion(identity: SessionIdentity): void {
@@ -347,6 +362,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
   private readonly sessionRoots = new WeakMap<SessionInfo, SessionRoots>();
   private selectionRevision = 0;
   private readonly closing = new Map<SessionInfo, Promise<CloseOutcome>>();
+  /** Sessions whose last observed state reported background work, keyed by source and session ID. */
+  private readonly backgroundActive = new Set<string>();
 
   /**
    * Cache of each agent's capabilities, so the tree can render
@@ -369,7 +386,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
     terminalDisplays?: TerminalDisplays,
   ) {
     super();
-    this.retained = new SessionStates(() => this.emit('activity-changed'), terminalDisplays);
+    this.retained = new SessionStates(() => {
+      this.settleBackgroundOutcomes();
+      this.emit('activity-changed');
+    }, terminalDisplays);
   }
 
   /**
@@ -628,6 +648,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
     try {
       driver = await this.connectionManager.connect(agentName, agentProcess, agentProcess.id, {
         handleUpdate: (sessionId, update, schema) => this.acceptUpdate(agentProcess, sessionId, update, schema),
+        childPermissionLabel: (sessionId) => lifetime.accepting ? this.retained.childPermissionLabel(
+          { identity: { configuredName: lifetime.name, sessionId }, sourceId: agentProcess.id },
+          (rootId) => this.getSession({ configuredName: lifetime.name, sessionId: rootId })?.agentId === agentProcess.id) : undefined,
       }, () => {
         this.retireSource(agentProcess);
         if (this.agents.get(lifetime.name)?.process === agentProcess) {
@@ -702,8 +725,21 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
     const identity: SessionIdentity = { configuredName: lifetime.name, sessionId };
     const origin: SessionOrigin = { identity, sourceId: process.id };
     const now = Date.now();
+    const child = !registration && this.retained.acceptChild(origin, update, now,
+      (rootId) => this.getSession({ configuredName: lifetime.name, sessionId: rootId })?.agentId === process.id);
+    if (child) {
+      if (!child.historical) {
+        if (update.kind === 'foreground') { this.applyForegroundState(identity, update.state, process.id, update.outcome); }
+        if (update.kind === 'toolCall') {
+          const reviewOwner = { configuredName: lifetime.name, sessionId: child.rootId };
+          this.updates.handleUpdate({ input: { origin, reviewOwner, update, schema }, registration: undefined });
+        }
+      }
+      return;
+    }
     if (registration) { this.retained.accept(registration, update, now); }
     else if (this.acceptsOpening(process.id, sessionId)) { this.retained.acceptOpening(origin, update, now); }
+    if (update.kind === 'childSession' || update.kind === 'replayComplete' || update.kind === 'activityUnknown') { return; }
     // Early metadata is source-local even when another source currently owns this raw ID.
     switch (update.kind) {
       case 'configOptions':
@@ -1004,6 +1040,27 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> implement
 
     logDebug('Cancelling turn', { sessionId });
     await driver.cancel(sessionId);
+  }
+
+  async cancelChildBranch(root: SessionIdentity, parentId: string, childId: string): Promise<void> {
+    const session = this.getActiveSession();
+    if (session?.sessionId !== root.sessionId || session.agentName !== root.configuredName
+      || this.loading.has(session) || this.reloading.has(session) || this.closing.has(session)) { return; }
+    const driver = this.driverFor(session);
+    if (!driver || driver.closed) { return; }
+    const targets = cancellableChildBranch(this.retained.view(root)?.children, parentId, childId);
+    await Promise.all(targets.map((id) => driver.cancel(id, 'child')));
+  }
+
+  async cancelBackgroundWork(root: SessionIdentity, sessionId: string, target: BackgroundWorkTarget): Promise<void> {
+    const session = this.getActiveSession();
+    if (session?.sessionId !== root.sessionId || session.agentName !== root.configuredName
+      || this.loading.has(session) || this.reloading.has(session) || this.closing.has(session)) { return; }
+    const driver = this.driverFor(session);
+    if (!driver || driver.closed) { return; }
+    const state = this.retained.view(root);
+    const owner = sessionId === root.sessionId ? state : state?.children?.get(sessionId);
+    if (owner && canCancelBackgroundWork(owner, target)) { await driver.cancelBackgroundWork?.(sessionId, target); }
   }
 
   sessionNeedsStop(session: SessionInfo): boolean {

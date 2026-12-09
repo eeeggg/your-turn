@@ -111,6 +111,10 @@ export function questionNotification(window: Page): Locator {
   return chatFrame(window).getByRole('button', { name: /elicitation.*awaiting your response$/ });
 }
 
+export function questionNavigation(window: Page): Locator {
+  return chatFrame(window).getByRole('navigation', { name: 'Elicitation navigation', exact: true });
+}
+
 export function pendingQuestions(window: Page): Locator {
   return chatFrame(window).getByLabel('Pending elicitations', { exact: true });
 }
@@ -143,6 +147,14 @@ export function chatUserMessages(window: Page): Locator {
 
 export function chatTranscript(window: Page): Locator {
   return chatFrame(window).locator('#messages');
+}
+
+export function childTranscript(window: Page): Locator {
+  return chatFrame(window).getByRole('region', { name: 'Child transcript' });
+}
+
+export function activeChildSessions(window: Page): Locator {
+  return chatFrame(window).getByRole('region', { name: 'Active child sessions' });
 }
 
 export async function measureTranscriptSwitch(window: Page, tabName: string, marker: string): Promise<number> {
@@ -192,6 +204,20 @@ export async function measureTranscriptSwitch(window: Page, tabName: string, mar
 
 export function chatTranscriptScroll(window: Page): Locator {
   return chatFrame(window).locator('#transcriptScroll');
+}
+
+/** The bar above the composer that the user drags to resize it, by the webview's own ID. */
+export function composerResizeHandle(window: Page): Locator {
+  return chatFrame(window).locator('#resizeHandle');
+}
+
+/** The scroll pane of an open tool call's output, by the webview's own tool call ID and class. */
+export function toolOutput(window: Page, toolCallId: string): Locator {
+  return chatFrame(window).locator(`#tc-${toolCallId} .tc-body-content`);
+}
+
+export function chatBackgroundWork(window: Page): Locator {
+  return chatFrame(window).getByRole('region', { name: 'Background work', exact: true });
 }
 
 export function jumpToEnd(window: Page): Locator {
