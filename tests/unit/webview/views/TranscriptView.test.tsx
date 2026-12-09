@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import type {
   DiffFile,
@@ -268,12 +268,16 @@ function renderChatView(retained = false) {
 
 const retainedQueueView = () => renderChatView(true);
 
+const backgroundToggle = (container: HTMLElement = document.body) =>
+  within(container).getByRole('button', { name: /^Background: / });
+const backgroundItems = (container: HTMLElement = document.body) => within(container).queryByRole('list', { name: 'Background work items' });
+
 it('pins the latest reported background work above the scroll pane while the root is idle', () => {
   const chat = renderChatView(true);
   chat.connect();
-  expect(screen.queryByText(/^Background work:/)).toBeNull();
+  expect(screen.queryByText(/^Background:/)).toBeNull();
   chat.background(['terminal', 'tool_call', 'subagent', 'subagent', 'other']);
-  const summary = screen.getByText('Background work: 1 terminal, 1 tool call, 2 child sessions, 1 other item');
+  const summary = screen.getByText('Background: 1 terminal, 1 tool call, 2 child sessions, 1 other item');
   expect(document.querySelector('#transcriptScroll')?.contains(summary)).toBe(false);
   const scroll = document.querySelector('#transcriptScroll');
   if (!scroll) { throw new Error('Missing transcript scroll pane'); }
@@ -281,18 +285,107 @@ it('pins the latest reported background work above the scroll pane while the roo
   expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Cancel current turn' }).disabled).toBe(true);
   expect(screen.queryByRole('region', { name: 'Active child sessions' })).toBeNull();
   chat.background(['tool_call']);
-  expect(screen.getByText('Background work: 1 tool call')).toBeTruthy();
+  expect(screen.getByText('Background: 1 tool call')).toBeTruthy();
   chat.background([]);
-  expect(screen.queryByText(/^Background work:/)).toBeNull();
+  expect(screen.queryByText(/^Background:/)).toBeNull();
   chat.background(['terminal']);
   chat.background();
-  expect(screen.queryByText(/^Background work:/)).toBeNull();
+  expect(screen.queryByText(/^Background:/)).toBeNull();
+});
+
+it('collapses background work to one usage-style row and floats its items only while expanded', () => {
+  const chat = renderChatView(true);
+  chat.connect();
+  chat.background(['terminal', 'subagent']);
+  const region = screen.getByRole('region', { name: 'Background work' });
+  const toggle = backgroundToggle(region);
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(toggle.getAttribute('aria-controls')).toBeNull();
+  expect(toggle.className).toMatch(/\btext-muted-foreground\b/);
+  expect(toggle.className).toMatch(/\btabular-nums\b/);
+  expect(toggle.className).toMatch(/\bpy-0\.5\b/);
+  expect(toggle.querySelector('svg')).not.toBeNull();
+  expect(region.className).toMatch(/\btext-xs\b/);
+  expect(region.className).not.toMatch(/\b(absolute|fixed)\b/);
+  expect(backgroundItems()).toBeNull();
+  expect(region.textContent).not.toContain('Terminal:');
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  const items = backgroundItems();
+  assert.exists(items);
+  const popover = document.getElementById(toggle.getAttribute('aria-controls') ?? '');
+  assert.exists(popover);
+  expect(popover.contains(items)).toBe(true);
+  expect(popover.className).toMatch(/\babsolute\b/);
+  expect(popover.className).toMatch(/\bmax-h-\[min\(20rem,60vh\)\]/);
+  expect(popover.className).toMatch(/\boverflow-y-auto\b/);
+  expect(items.textContent).toContain('Terminal: item-0');
+  expect(items.textContent).toContain('Child session: item-1');
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(backgroundItems()).toBeNull();
+});
+
+it('keeps background work expanded when focus leaves and closes it on Escape with focus returned', () => {
+  const chat = renderChatView(true);
+  chat.connect();
+  chat.backgroundTool();
+  const prompt = chat.part<HTMLTextAreaElement>('#promptInput');
+  prompt.focus();
+  const toggle = backgroundToggle();
+  fireEvent.click(toggle);
+  const items = backgroundItems();
+  assert.exists(items);
+
+  const stop = within(items).getByRole('button', { name: 'Stop Watch files' });
+  act(() => { stop.focus(); });
+  act(() => { prompt.focus(); });
+  expect(document.activeElement).toBe(prompt);
+  expect(backgroundItems()).not.toBeNull();
+
+  act(() => { stop.focus(); });
+  fireEvent.keyDown(stop, { key: 'Escape' });
+  expect(backgroundItems()).toBeNull();
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(prompt);
+});
+
+it('remembers the expanded state across an empty background list and between root and child transcripts', () => {
+  const chat = renderChatView(true);
+  chat.connect();
+  chat.child(SESSION_ID, 'child', 'Child', 'Child transcript text');
+  chat.background(['terminal']);
+  chat.background(['tool_call'], 'child');
+  fireEvent.click(backgroundToggle());
+  expect(backgroundItems()).not.toBeNull();
+
+  chat.background([]);
+  expect(screen.queryByRole('region', { name: 'Background work' })).toBeNull();
+  chat.background(['terminal']);
+  expect(backgroundToggle().getAttribute('aria-expanded')).toBe('true');
+  expect(backgroundItems()).not.toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open child transcript' }));
+  const inspection = screen.getByRole('region', { name: 'Child transcript' });
+  expect(backgroundToggle(inspection).getAttribute('aria-expanded')).toBe('true');
+  fireEvent.click(backgroundToggle(inspection));
+  expect(backgroundItems(inspection)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+  expect(backgroundToggle().getAttribute('aria-expanded')).toBe('false');
+
+  chat.background([]);
+  chat.background(['terminal']);
+  expect(backgroundToggle().getAttribute('aria-expanded')).toBe('false');
 });
 
 it('offers the same item stop in the panel and on its tool call row', () => {
   const chat = renderChatView(true);
   chat.connect();
   chat.backgroundTool();
+  expect(screen.getAllByRole('button', { name: 'Stop Watch files' })).toHaveLength(1);
+  fireEvent.click(backgroundToggle());
   const stops = screen.getAllByRole('button', { name: 'Stop Watch files' });
   expect(stops).toHaveLength(2);
   expect(stops.map((stop) => stop.textContent)).toEqual(['Stop', '']);
@@ -335,17 +428,17 @@ it('shows only the inspected session’s background work and restores the parent
   chat.background(['tool_call'], 'nested');
   fireEvent.click(screen.getByRole('button', { name: 'Open child transcript' }));
   const inspection = () => screen.getByRole('region', { name: 'Child transcript' });
-  expect(inspection().textContent).toContain('Background work: 2 terminals');
+  expect(inspection().textContent).toContain('Background: 2 terminals');
   fireEvent.click(screen.getByRole('button', { name: 'Open child transcript' }));
-  expect(inspection().textContent).toContain('Background work: 1 tool call');
+  expect(inspection().textContent).toContain('Background: 1 tool call');
   chat.background(['other'], 'nested');
-  expect(inspection().textContent).toContain('Background work: 1 other item');
+  expect(inspection().textContent).toContain('Background: 1 other item');
   chat.background(undefined, 'nested');
-  expect(inspection().textContent).not.toContain('Background work:');
-  fireEvent.click(screen.getByRole('button', { name: /back/i }));
-  expect(inspection().textContent).toContain('Background work: 2 terminals');
-  fireEvent.click(screen.getByRole('button', { name: /back/i }));
-  expect(screen.getByText('Background work: 1 child session')).toBeTruthy();
+  expect(inspection().textContent).not.toContain('Background:');
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+  expect(inspection().textContent).toContain('Background: 2 terminals');
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+  expect(screen.getByText('Background: 1 child session')).toBeTruthy();
 });
 
 it('offers Stop for an eligible branch without enabling Root Stop or stopping the branch optimistically', () => {
@@ -367,7 +460,7 @@ it('offers Stop for an eligible branch without enabling Root Stop or stopping th
   fireEvent.click(screen.getByRole('button', { name: 'Coordinator — Active descendants · 2 descendants working' }));
   fireEvent.click(screen.getByRole('button', { name: 'Stop branch: Worker' }));
   expect(chat.cancelChildBranch).toHaveBeenLastCalledWith(chat.target(), 'coordinator', 'worker');
-  fireEvent.click(screen.getByRole('button', { name: /back/i }));
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }));
   chat.childActivity('worker', 'idle');
   expect(screen.queryByRole('button', { name: 'Stop branch: Coordinator' })).toBeNull();
   expect(screen.getByText('Coordinator · 1 descendant working')).toBeTruthy();

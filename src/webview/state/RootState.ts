@@ -40,6 +40,8 @@ import {
 export interface RootState {
   readonly children?: Extract<ExtensionToWebviewMessage, { type: 'contentSnapshot' }>['children'];
   readonly background?: Extract<ExtensionToWebviewMessage, { type: 'contentSnapshot' }>['background'];
+  /** One choice for the whole chat view, kept while no background work shows; not persisted across a reload. */
+  readonly backgroundExpanded?: boolean;
   readonly readingRequest?: number;
   readonly inspection?: { readonly path: readonly string[]; readonly transcript: TranscriptState; readonly received: boolean; readonly background?: RootState['background'] } | undefined;
   readonly activeSession: ActiveSession | null;
@@ -59,6 +61,7 @@ export type Action = ExtensionToWebviewMessage | PickerAction | PromptBoxAction 
   | { type: 'cancelTurnRequested' }
   | { type: 'cancelChildBranchRequested'; id: string }
   | { type: 'cancelBackgroundWorkRequested'; kind: 'terminal' | 'tool_call'; id: string }
+  | { type: 'backgroundToggled'; expanded: boolean }
   | { type: 'sessionTabSelected' | 'sessionTabClosed'; tabId: string };
 
 export const initialState: RootState = {
@@ -127,6 +130,9 @@ export function update(state: RootState, action: Action, now: number): Transitio
     const { transcript } = inspection;
     const next = updateTranscript(transcript, action.action, now).state;
     return { state: next === transcript ? state : { ...state, inspection: { ...inspection, transcript: next } }, outgoing: [] };
+  }
+  if (action.type === 'backgroundToggled') {
+    return { state: state.backgroundExpanded === action.expanded ? state : { ...state, backgroundExpanded: action.expanded }, outgoing: [] };
   }
   if (action.type === 'loadSessionStart' || action.type === 'clearTranscript') {
     state = state.inspection || state.children || state.background ? { ...state, inspection: undefined, children: undefined, background: null } : state;
