@@ -2,7 +2,7 @@
 
 ## Tooling and Verification
 
-- Use Node.js 24 (`.nvmrc`) and npm. Read `package.json` for the supported
+- Use Node.js 26 (`.nvmrc`) and npm. Read `package.json` for the supported
   operations; use its npm scripts instead of invoking framework CLIs or runner
   files directly for operations they provide.
 - Start with [tests/AGENTS.md](tests/AGENTS.md) when choosing a test layer,

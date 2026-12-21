@@ -96,6 +96,7 @@ function reduced(state: SessionStateView, update: SessionUpdate, now: number, lo
     const { used, size, cost } = update;
     return { ...state, usage: { used, size, cost } };
   }
+  if (update.kind === 'noUsage') { return state.usage === null ? state : { ...state, usage: null }; }
   const content = updateContent(state.content, update, now, loading);
   return content === state.content ? state : { ...state, content };
 }

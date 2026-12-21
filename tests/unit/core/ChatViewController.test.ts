@@ -957,13 +957,30 @@ describe('ChatViewController', () => {
       expect(pickers(sessionInfo({ configOptions: [modelOption], modes }))).toEqual([modelPicker]);
     });
 
-    it('shows no picker for modes without any, or for config options other than selects with values', () => {
+    it('shows no picker for modes without any, or for a select without values', () => {
       expect(pickers(sessionInfo({ configOptions: null, modes: { current: 'ask', available: [] } }))).toEqual([]);
       const unpickable: ConfigOption[] = [
-        { kind: 'boolean', id: 'fast', name: 'Fast', description: null, category: 'other', current: false },
         { kind: 'select', id: 'empty', name: 'Empty', description: null, category: 'other', current: '', groups: [] },
       ];
       expect(pickers(sessionInfo({ configOptions: unpickable, modes }))).toEqual([]);
+    });
+
+    it('shows a boolean option as a picker of True and False under its name, in the order the agent lists the options', () => {
+      const options: ConfigOption[] = [
+        { kind: 'boolean', id: 'fast', name: 'Fast mode', description: 'Answers sooner', category: 'speed', current: false },
+        modelOption,
+        { kind: 'boolean', id: 'plan', name: 'Plan first', description: null, category: 'other', current: true },
+      ];
+      const truth = (name: string, current: 'true' | 'false') => ({ name, current, groups: [{ header: name, values: [
+        { id: 'true', name: 'True', description: null },
+        { id: 'false', name: 'False', description: null },
+      ] }] });
+
+      expect(pickers(sessionInfo({ configOptions: options }))).toEqual([
+        { id: 'fast', category: 'speed', description: 'Answers sooner', ...truth('Fast mode', 'false') },
+        modelPicker,
+        { id: 'plan', category: 'other', description: null, ...truth('Plan first', 'true') },
+      ]);
     });
 
     it('keeps the groups and headers of grouped values', () => {
@@ -1136,6 +1153,34 @@ describe('ChatViewController', () => {
       expect(sessions.setConfigOption).toHaveBeenCalledExactlyOnceWith({ configuredName: 'fake', sessionId: SESSION_ID }, 'model', 'b');
       expect(sessions.setMode).not.toHaveBeenCalled();
       expect(environment.take()).toEqual([{ type: 'pickers', pickers: [{ ...modelPicker, current: 'b' }] }]);
+    });
+
+    it.each([['true', true], ['false', false]] as const)('sets a boolean option to %s as a boolean', async (value, expected) => {
+      const parts = setup();
+      const { sessions, controller } = parts;
+      sessions.session = sessionInfo({ configOptions: [
+        { kind: 'boolean', id: 'fast', name: 'Fast mode', description: null, category: 'speed', current: !expected },
+      ] });
+      const target = await issuedTarget(parts);
+
+      await controller.handleMessage({ type: 'pickerValueChosen', target, pickerId: 'fast', value });
+
+      expect(sessions.setConfigOption).toHaveBeenCalledExactlyOnceWith({ configuredName: 'fake', sessionId: SESSION_ID }, 'fast', expected);
+    });
+
+    it('ignores a value a boolean option does not have', async () => {
+      const parts = setup();
+      const { sessions, environment, controller } = parts;
+      sessions.session = sessionInfo({ configOptions: [
+        { kind: 'boolean', id: 'fast', name: 'Fast mode', description: null, category: 'speed', current: false },
+      ] });
+      const target = await issuedTarget(parts);
+      environment.take();
+
+      await controller.handleMessage({ type: 'pickerValueChosen', target, pickerId: 'fast', value: 'yes' });
+
+      expect(sessions.setConfigOption).not.toHaveBeenCalled();
+      expect(environment.take()).toEqual([]);
     });
 
     it("rolls the picker back to the session's options when setting one fails", async () => {
@@ -1515,6 +1560,14 @@ describe('ChatViewController', () => {
 
       expect(environment.take()).toHaveLength(1);
       expect(environment.transcript().usage).toEqual({ used: 1000, size: 200000, cost: null });
+    });
+
+    it('clears usage the agent no longer reports in full', () => {
+      const { environment, controller } = setup();
+      controller.handleSessionUpdate(SESSION_ID, { kind: 'usage', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } });
+      controller.handleSessionUpdate(SESSION_ID, { kind: 'noUsage' });
+
+      expect(environment.transcript().usage).toBeNull();
     });
 
     it('replaces prior usage only when replay commits and clears absent replay usage', () => {

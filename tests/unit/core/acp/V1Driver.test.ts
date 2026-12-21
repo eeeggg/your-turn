@@ -522,7 +522,7 @@ describe('V1Driver', () => {
       ]);
     });
 
-    it('keeps booleans, which no picker shows but which still replace modes', async () => {
+    it('keeps booleans, which still replace modes', async () => {
       expect(await configOptionsOf({ id: 'fast', name: 'Fast', description: 'Answers sooner', type: 'boolean', currentValue: true })).toEqual([
         { kind: 'boolean', id: 'fast', name: 'Fast', description: 'Answers sooner', category: 'other', current: true },
       ]);
@@ -532,7 +532,9 @@ describe('V1Driver', () => {
       ['mode', 'mode'],
       ['model', 'model'],
       ['thought_level', 'thought_level'],
-      ['model_config', 'other'],
+      ['model_config', 'model_config'],
+      ['speed', 'speed'],
+      ['_vendor_budget', 'other'],
       [null, 'other'],
     ] as const)('gives a config option of category %s the category %s', async (category, expected) => {
       const [option] = await configOptionsOf({ ...modelOption, category }) ?? [];
