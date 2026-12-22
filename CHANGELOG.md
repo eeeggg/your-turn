@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.2 — 2026-12-22
+
+### Subagents and background work
+
+- See the subagents an agent starts as cards in its transcript, and open each
+  one to read its transcript. A subagent's result appears in its parent's
+  transcript. Works with agents on ACP v1 and v2.
+- Edits a subagent makes join the parent session's review.
+- See an agent's background work in one Background row with counts. Open it
+  to list the items and stop one, or stop a whole subagent branch.
+- A tab shows as working while its background work or subagents are still
+  running, not only during its own turn.
+
+### Sessions and chat
+
+- Agent messages render LaTeX math, Mermaid diagrams and CJK emphasis.
+  Diagrams follow the VS Code theme and editor font.
+- Scrolling up or selecting text in the transcript stops following new
+  output; scrolling back to the bottom resumes it. Questions from the agent
+  appear below the transcript instead of covering it.
+- Agent options that are on or off show as True/False pickers.
+- Context usage that ACP v2 agents report in parts stays accurate, and a cost
+  left out of an update is no longer cleared.
+
 ## 0.6.1 — 2026-11-26 — Beta
 
 ### Sessions and chat
