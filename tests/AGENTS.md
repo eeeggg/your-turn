@@ -32,7 +32,7 @@ Use the supported npm scripts for tests, coverage, typechecking and linting.
 
 ### Prerequisites
 
-- Use Node 24 (`.nvmrc`) and installed project dependencies.
+- Use Node 26 (`.nvmrc`) and installed project dependencies.
 - Linux integration needs working Xvfb (`xvfb-run`) or an accepted existing
   display. Integration does not use bubblewrap. Linux desktop UI and its
   containment regressions require `bubblewrap` (`bwrap`), permission to create

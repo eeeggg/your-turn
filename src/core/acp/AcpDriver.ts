@@ -52,7 +52,7 @@ export interface Modes {
   available: Mode[];
 }
 
-export type ConfigCategory = 'mode' | 'model' | 'thought_level' | 'other';
+export type ConfigCategory = 'mode' | 'model' | 'model_config' | 'speed' | 'thought_level' | 'other';
 
 export interface ConfigValue {
   id: string;
@@ -197,7 +197,7 @@ interface SessionUsage {
   used: number;
   /** The current effective context-window limit in tokens. */
   size: number;
-  /** Null when the agent reports no cost. */
+  /** Null when no cost is known. */
   cost: { amount: number; currency: string } | null;
 }
 
@@ -264,6 +264,8 @@ export type SessionUpdate =
   /** The agent switched the session's mode itself. */
   | { kind: 'currentMode'; modeId: string }
   | ({ kind: 'usage' } & SessionUsage)
+  /** The agent no longer reports both the context used and its size. */
+  | { kind: 'noUsage' }
   | ({ kind: 'compactionUpdate' } & CompactionUpdate)
   | ({ kind: 'compactionSummaryChunk' } & CompactionSummaryChunk)
   /** A null title clears the session's title; a missing one leaves it unchanged. */

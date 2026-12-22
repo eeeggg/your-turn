@@ -215,6 +215,8 @@ function configCategory(category: string | null | undefined): ConfigCategory {
   switch (category) {
     case 'mode':
     case 'model':
+    case 'model_config':
+    case 'speed':
     case 'thought_level':
       return category;
     default:

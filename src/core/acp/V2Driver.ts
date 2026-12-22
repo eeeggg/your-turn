@@ -170,7 +170,7 @@ export class V2Driver implements AcpDriver {
   }
 
   private async resume(sessionId: string, roots: SessionRoots, replayFrom: Acp.ReplayFrom | null): Promise<SessionState> {
-    this.translator.forgetPrompts(sessionId);
+    this.translator.forgetSession(sessionId);
     const response = await sessionChecked(sessionId, this.connection.agent.request(Acp.methods.agent.session.resume, {
       sessionId,
       cwd: roots.cwd,
@@ -324,15 +324,24 @@ function turnFailure(error: Acp.Error | null | undefined): Error {
   return isAuthRequired(error) ? new AuthRequired(message) : new Error(message);
 }
 
+/** A session's usage as last reported; null is a field the agent has not reported or has cleared. */
+interface ReportedUsage {
+  readonly used: number | null;
+  readonly size: number | null;
+  readonly cost: { amount: number; currency: string } | null;
+}
+
 /**
  * Translates v2's session updates, keeping what v2 leaves to the client: each tool call's content, which chunks append
- * to and an upsert's content replaces, and the sessions running a prompt's turn, during which the agent reports the
- * prompt back as a user message the chat view already shows.
+ * to and an upsert's content replaces, each session's usage, whose updates change only the fields they carry, and the
+ * sessions running a prompt's turn, during which the agent reports the prompt back as a user message the chat view
+ * already shows.
  */
 class Translator {
   constructor(private readonly foreground: Foreground) {}
   private readonly localPrompts = new Map<string, Set<string>>();
   private readonly toolCallContents = new Map<string, Map<string, ToolCallContent[]>>();
+  private readonly usages = new Map<string, ReportedUsage>();
 
   accepted(sessionId: string, messageId: string): void {
     const prompts = this.localPrompts.get(sessionId) ?? new Set<string>();
@@ -340,13 +349,16 @@ class Translator {
     this.localPrompts.set(sessionId, prompts);
   }
 
-  forgetPrompts(sessionId: string): void {
+  /** The session is being reached again: what the agent reported before no longer stands. */
+  forgetSession(sessionId: string): void {
     this.localPrompts.delete(sessionId);
+    this.usages.delete(sessionId);
   }
 
   clear(): void {
     this.localPrompts.clear();
     this.toolCallContents.clear();
+    this.usages.clear();
   }
 
   private isLocalPrompt(sessionId: string, messageId: string): boolean {
@@ -487,12 +499,7 @@ class Translator {
       return { kind: 'configOptions', options: configOptions(update.configOptions) };
     }
     if (updates.isUsageUpdate(update)) {
-      return {
-        kind: 'usage',
-        used: update.used,
-        size: update.size,
-        cost: update.cost ? { amount: update.cost.amount, currency: update.cost.currency } : null,
-      };
+      return this.usage(sessionId, update);
     }
     if (updates.isCompactionUpdate(update)) {
       return {
@@ -518,6 +525,19 @@ class Translator {
       };
     }
     return null;
+  }
+
+  /** An omitted field keeps its last reported value and `null` clears it; without both the context used and its size, there is no usage to show. */
+  private usage(sessionId: string, update: Acp.UsageUpdate): SessionUpdate {
+    const last = this.usages.get(sessionId) ?? { used: null, size: null, cost: null };
+    const reported: ReportedUsage = {
+      used: update.used === undefined ? last.used : update.used,
+      size: update.size === undefined ? last.size : update.size,
+      cost: update.cost === undefined ? last.cost : update.cost && { amount: update.cost.amount, currency: update.cost.currency },
+    };
+    this.usages.set(sessionId, reported);
+    const { used, size, cost } = reported;
+    return used === null || size === null ? { kind: 'noUsage' } : { kind: 'usage', used, size, cost };
   }
 
   private contentsIn(sessionId: string): Map<string, ToolCallContent[]> {
@@ -894,6 +914,8 @@ function configCategory(category: string | null | undefined): ConfigCategory {
   switch (category) {
     case 'mode':
     case 'model':
+    case 'model_config':
+    case 'speed':
     case 'thought_level':
       return category;
     default:

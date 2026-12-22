@@ -386,7 +386,9 @@ describe('V2Driver', () => {
       ['mode', 'mode'],
       ['model', 'model'],
       ['thought_level', 'thought_level'],
-      ['model_config', 'other'],
+      ['model_config', 'model_config'],
+      ['speed', 'speed'],
+      ['_vendor_budget', 'other'],
       [null, 'other'],
     ] as const)('gives a config option of category %s the category %s', async (category, expected) => {
       const [option] = await configOptionsOf({ ...modelOption, category }) ?? [];
@@ -1241,7 +1243,7 @@ describe('V2Driver', () => {
         .toEqual([{ kind: 'usage', used: 0, size: 0, cost: { amount: 0, currency: 'JPY' } }]);
     });
 
-    it('passes on successive snapshots unchanged when context shrinks, the limit changes and cost is no longer reported', async () => {
+    it('passes on successive snapshots when context shrinks and the limit changes, keeping the cost an update leaves out', async () => {
       expect(await updatesFor(
         { sessionUpdate: 'usage_update', used: 90000, size: 200000, cost: { amount: 1.25, currency: 'USD' } },
         { sessionUpdate: 'usage_update', used: 15000, size: 100000, cost: { amount: 1.5, currency: 'USD' } },
@@ -1249,7 +1251,85 @@ describe('V2Driver', () => {
       )).toEqual([
         { kind: 'usage', used: 90000, size: 200000, cost: { amount: 1.25, currency: 'USD' } },
         { kind: 'usage', used: 15000, size: 100000, cost: { amount: 1.5, currency: 'USD' } },
-        { kind: 'usage', used: 16000, size: 100000, cost: null },
+        { kind: 'usage', used: 16000, size: 100000, cost: { amount: 1.5, currency: 'USD' } },
+      ]);
+    });
+
+    it('keeps the last reported value of each field an update leaves out', async () => {
+      expect(await updatesFor(
+        { sessionUpdate: 'usage_update', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } },
+        { sessionUpdate: 'usage_update', used: 2000 },
+        { sessionUpdate: 'usage_update', size: 400000 },
+        { sessionUpdate: 'usage_update', cost: { amount: 0.75, currency: 'USD' } },
+        { sessionUpdate: 'usage_update' },
+      )).toEqual([
+        { kind: 'usage', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } },
+        { kind: 'usage', used: 2000, size: 200000, cost: { amount: 0.5, currency: 'USD' } },
+        { kind: 'usage', used: 2000, size: 400000, cost: { amount: 0.5, currency: 'USD' } },
+        { kind: 'usage', used: 2000, size: 400000, cost: { amount: 0.75, currency: 'USD' } },
+        { kind: 'usage', used: 2000, size: 400000, cost: { amount: 0.75, currency: 'USD' } },
+      ]);
+    });
+
+    it('reports no usage while the context used or its size is cleared, and again once both are reported', async () => {
+      expect(await updatesFor(
+        { sessionUpdate: 'usage_update', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } },
+        { sessionUpdate: 'usage_update', used: null },
+        { sessionUpdate: 'usage_update', used: 3000 },
+        { sessionUpdate: 'usage_update', size: null },
+        { sessionUpdate: 'usage_update', size: 100000, cost: null },
+      )).toEqual([
+        { kind: 'usage', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } },
+        { kind: 'noUsage' },
+        { kind: 'usage', used: 3000, size: 200000, cost: { amount: 0.5, currency: 'USD' } },
+        { kind: 'noUsage' },
+        { kind: 'usage', used: 3000, size: 100000, cost: null },
+      ]);
+    });
+
+    it('reports no usage until both the context used and its size have been reported', async () => {
+      expect(await updatesFor(
+        { sessionUpdate: 'usage_update', cost: { amount: 0.5, currency: 'USD' } },
+        { sessionUpdate: 'usage_update', size: 200000 },
+        { sessionUpdate: 'usage_update', used: 1000 },
+      )).toEqual([
+        { kind: 'noUsage' },
+        { kind: 'noUsage' },
+        { kind: 'usage', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } },
+      ]);
+    });
+
+    it("keeps each session's usage apart", async () => {
+      expect(await passedUp(
+        [SESSION_ID, { sessionUpdate: 'usage_update', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } }],
+        [OTHER_SESSION_ID, { sessionUpdate: 'usage_update', used: 7000 }],
+        [OTHER_SESSION_ID, { sessionUpdate: 'usage_update', size: 100000 }],
+      )).toEqual([
+        [SESSION_ID, { kind: 'usage', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } }],
+        [OTHER_SESSION_ID, { kind: 'noUsage' }],
+        [OTHER_SESSION_ID, { kind: 'usage', used: 7000, size: 100000, cost: null }],
+      ]);
+    });
+
+    it.each(['loadSession', 'resumeSession'] as const)('starts usage over when a session is reached again through %s', async (reach) => {
+      let resumes = 0;
+      const { driver, updates } = await connectedDriver(() => fakeV2Agent()
+        .onRequest(V2.methods.agent.session.resume, async ({ client }) => {
+          resumes += 1;
+          await notify(client, resumes === 1
+            ? { sessionUpdate: 'usage_update', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } }
+            : { sessionUpdate: 'usage_update', used: 2000 });
+          return {};
+        })
+        .onRequest(V2.methods.agent.session.list, () => ({ sessions: [] })));
+
+      await driver[reach](SESSION_ID, work);
+      await driver[reach](SESSION_ID, work);
+      await driver.listSessions({});
+
+      expect(updates).toEqual([
+        [SESSION_ID, { kind: 'usage', used: 1000, size: 200000, cost: { amount: 0.5, currency: 'USD' } }],
+        [SESSION_ID, { kind: 'noUsage' }],
       ]);
     });
 

@@ -98,7 +98,7 @@ export interface PickerValueGroup {
 export interface Picker {
   /** Unique among the session's pickers; the extension knows what it stands for. */
   id: string;
-  category: 'mode' | 'model' | 'thought_level' | 'other';
+  category: 'mode' | 'model' | 'model_config' | 'speed' | 'thought_level' | 'other';
   name: string;
   description: string | null;
   /** The ID of the chosen value. */
@@ -112,7 +112,7 @@ export interface SessionUsage {
   used: number;
   /** The current effective context-window limit in tokens. */
   size: number;
-  /** Null when no cost was reported in this snapshot. */
+  /** Null when no cost is known. */
   cost: { amount: number; currency: string } | null;
 }
 

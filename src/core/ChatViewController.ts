@@ -760,9 +760,11 @@ export class ChatViewController {
     const session = this.sessions.getActiveSession();
     if (!activeId || !session || !value) { return; }
     const isConfigOption = (session.configOptions?.length ?? 0) > 0;
+    const configured = isConfigOption ? chosenValue(session.configOptions?.find((option) => option.id === pickerId), value) : value;
+    if (configured === undefined) { return; }
     try {
       if (isConfigOption) {
-        await this.sessions.setConfigOption({ configuredName: session.agentName, sessionId: session.sessionId }, pickerId, value);
+        await this.sessions.setConfigOption({ configuredName: session.agentName, sessionId: session.sessionId }, pickerId, configured);
         if (this.sessions.getActiveSession() !== session) { return; }
         this.sendPickers(activeId);
       } else {
@@ -1317,7 +1319,7 @@ function samePresentationTarget(a: PresentationTarget, b: PresentationTarget): b
 
 function contentUpdate(update: SessionUpdate): boolean {
   return ['agentText', 'thoughtText', 'promptText', 'agentMessage', 'thoughtMessage', 'promptMessage', 'agentRichMessage', 'thoughtRichMessage', 'promptRichMessage',
-    'agentImage', 'thoughtImage', 'promptImage', 'toolCall', 'plan', 'usage', 'compactionUpdate', 'compactionSummaryChunk'].includes(update.kind);
+    'agentImage', 'thoughtImage', 'promptImage', 'toolCall', 'plan', 'usage', 'noUsage', 'compactionUpdate', 'compactionSummaryChunk'].includes(update.kind);
 }
 
 function contentPatches(
@@ -1425,12 +1427,16 @@ function slashCommand(command: SlashCommand): WebviewSlashCommand {
 
 /**
  * The session's pickers. Config options replace modes, as the ACP spec says, so the modes are a picker only for a
- * session without config options; only selects with values to choose from are pickers, as other kinds have none yet.
+ * session without config options; a boolean option is a picker of True and False, and a select is one only with values
+ * to choose from.
  */
 function pickersOf(session: SessionInfo): Picker[] {
   const options = session.configOptions ?? [];
   if (options.length > 0) {
-    return options.flatMap((option) => (option.kind === 'select' && option.groups.length > 0 ? [configPicker(option)] : []));
+    return options.flatMap((option) => {
+      if (option.kind === 'boolean') { return [booleanPicker(option)]; }
+      return option.groups.length > 0 ? [configPicker(option)] : [];
+    });
   }
   const { modes } = session;
   if (!modes || modes.available.length === 0) {
@@ -1447,6 +1453,27 @@ function pickersOf(session: SessionInfo): Picker[] {
       values: modes.available.map((mode) => ({ id: mode.id, name: mode.name, description: mode.description })),
     }],
   }];
+}
+
+function booleanPicker(option: Extract<ConfigOption, { kind: 'boolean' }>): Picker {
+  return {
+    id: option.id,
+    category: option.category,
+    name: option.name,
+    description: option.description,
+    current: String(option.current),
+    // True and False alone don't say what they set; the open list names the option above them.
+    groups: [{ header: option.name, values: [
+      { id: 'true', name: 'True', description: null },
+      { id: 'false', name: 'False', description: null },
+    ] }],
+  };
+}
+
+/** The value to set for a picker's chosen value ID: a boolean option's as a boolean; undefined for one it does not have. */
+function chosenValue(option: ConfigOption | undefined, value: string): string | boolean | undefined {
+  if (option?.kind !== 'boolean') { return value; }
+  return value === 'true' ? true : value === 'false' ? false : undefined;
 }
 
 function configPicker(option: Extract<ConfigOption, { kind: 'select' }>): Picker {
