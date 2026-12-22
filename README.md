@@ -56,7 +56,7 @@ Buffer helps you understand and decide how to respond to these changes.
 Today the evidence comes from the agent's own ACP messages, checked against
 the file as it is now. Agents can change files without reporting usable
 evidence, so the Review Buffer is not a complete audit of filesystem activity.
-Closing that gap means adding other sources of evidence over time. ACP message
+Closing that gap means adding other sources of evidence over time. ACP messages
 alone already provide enough visibility that we're using this extension to
 build itself.
 
