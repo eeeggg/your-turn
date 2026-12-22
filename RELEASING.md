@@ -17,9 +17,9 @@ This document defines the project's branch, versioning, and release policy.
 ## Versions
 
 The tracked version in `package.json` and `package-lock.json` is the intended
-release or Marketplace pre-release version. Both must agree. The first public release is 0.4.0 and is
-described as beta; that label does not establish a Marketplace pre-release
-channel.
+release or Marketplace pre-release version. Both must agree. The first public
+release is 0.4.0. Releases through 0.6.1 were described as beta; 0.6.2 is the
+first that is not. That label never established a Marketplace pre-release channel.
 
 Change versions deliberately during release planning, not for every contribution.
 Use npm's version operation rather than editing the manifest and running an
@@ -145,13 +145,11 @@ Publication is a separate, explicitly authorized operation:
 2. Create the matching `v<version>` tag on that exact source commit, verifying
    that the tag and both manifests agree. Do not move a published release tag.
 3. Create the GitHub Release with the corresponding changelog section and
-   attach the approved version-specific VSIX. Identify the release as beta
-   while the project is in beta.
+   attach the approved version-specific VSIX. Title it `Your Turn <version>`.
 4. Publish the same approved VSIX bytes to the Visual Studio Marketplace;
    do not rebuild or increment the version as part of uploading it.
    Use the channel selected when the candidate was packaged. Mark GitHub
-   releases for Marketplace pre-release candidates as pre-releases; the
-   project's beta maturity label alone does not require that channel.
+   releases for Marketplace pre-release candidates as pre-releases.
 5. Verify the GitHub download, source mapping, and Marketplace version. Record
    any partial publication failure and finish the missing destination using
    the same artifact rather than generating different contents for that version.
